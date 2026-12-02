@@ -1,6 +1,7 @@
 .DS_Store
 *.swp
 *.swo
+*.bak
 
 # Per-project Claude Code settings at the dotfiles repo root only.
 # The global config lives under stow/claude/.claude/ and IS tracked.
