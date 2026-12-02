@@ -232,7 +232,8 @@
       "docker *",
       "agent-browser *",
       "lighthouse *",
-      "git -C * fetch origin *"
+      "git -C * fetch origin *",
+      "git push -u origin *"
     ]
   },
   "effortLevel": "high",
