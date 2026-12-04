@@ -20,11 +20,12 @@ presets=(
   # allowed: a skill's allowed-tools approve its commands for the turn that ran
   # it and anything else is refused, since a Bash(...) entry in a role's tools
   # grants all of Bash. QA also keeps its read-only browser commands between
-  # turns, and adds the sandbox's TMPDIR, where its runs write: under dontAsk a
-  # command reading a file outside the session's folders is refused. Developer
-  # needs all of Bash.
+  # turns, and may read and write its run folders, $TMPDIR/qa-*, in any turn:
+  # Edit(...) is the rule that covers a write and Read(...) a read, including a
+  # command such as jq reading a file there. Path rules, not --add-dir, which
+  # shows a trust prompt in every new session. Developer needs all of Bash.
   "Developer|claude --agent developer:developer"
-  'QA|claude --agent qa:qa --permission-mode dontAsk --add-dir "/tmp/claude-$(id -u)" --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
+  'QA|claude --agent qa:qa --permission-mode dontAsk --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Edit(//tmp/claude-$(id -u)/qa-*/**)" "Read(//tmp/claude-$(id -u)/qa-*/**)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
   'Designer|claude --agent designer:designer --permission-mode dontAsk --allowedTools "Skill(designer:review)" "Skill(designer:contract)"'
   # The CTO is a Maestro: it makes a floor per task and recruits one Developer
   # there, with the commands below allowed one by one. It runs with the global
