@@ -30,10 +30,13 @@ presets=(
   # The CTO is a Maestro: it makes a floor per task and recruits one Developer
   # there, with the commands below allowed one by one. It runs with the global
   # "CTO" Maestri role, which starts it in <workspace>/.maestri/roles/<id>, so
-  # ../../.. is the workspace's directory. It always runs in auto mode, so it
-  # can question you; the allow rules skip the classifier for the hand-off, its
-  # merges and its pushes (force pushes stay denied in settings.json).
-  'CTO|claude --agent cto:cto --permission-mode auto --add-dir ../../.. --allowedTools "Skill(cto:plan)" "Skill(cto:task)" "Skill(cto:assign)" "Skill(cto:validate)" "Skill(cto:merge)" "Skill(cto:move)" "Skill(cto:status)" "Skill(maestri)" "Skill(maestri-chat)" "Skill(maestri-manager)" "Skill(maestri-workspace)" "Bash(maestri list)" "Bash(maestri floor list)" "Bash(maestri floor status *)" "Bash(maestri floor create *)" "Bash(maestri recruit *)" "Bash(maestri ask *)" "Bash(maestri check *)" "Bash(maestri note create *)" "Bash(maestri note read *)" "Bash(maestri note write *)" "Bash(maestri notify *)" "Bash(maestri say *)" "Bash(maestri recall *)" "Bash(git -C * fetch origin *)" "Bash(ls *)" "Bash(git -C * worktree add *)" "Bash(git -C * push origin *)" "Bash(git -C * push -u origin *)"'
+  # ../../.. is the workspace's directory: a Read(...) rule lets it read there,
+  # not --add-dir, which shows a trust prompt in every new session. It always
+  # runs in auto mode, so it can question you; the allow rules skip the
+  # classifier for the hand-off and its merges. Its git fetch, worktree add and
+  # push go through the classifier: a Bash(git -C * ...) rule allows any option
+  # at its * (force pushes stay denied in settings.json).
+  'CTO|claude --agent cto:cto --permission-mode auto --allowedTools "Read(/$(cd ../../.. && pwd)/**)" "Skill(cto:plan)" "Skill(cto:task)" "Skill(cto:assign)" "Skill(cto:validate)" "Skill(cto:merge)" "Skill(cto:move)" "Skill(cto:status)" "Skill(maestri)" "Skill(maestri-chat)" "Skill(maestri-manager)" "Skill(maestri-workspace)" "Bash(maestri list)" "Bash(maestri floor list)" "Bash(maestri floor status *)" "Bash(maestri floor create *)" "Bash(maestri recruit *)" "Bash(maestri ask *)" "Bash(maestri check *)" "Bash(maestri note create *)" "Bash(maestri note read *)" "Bash(maestri note write *)" "Bash(maestri notify *)" "Bash(maestri say *)" "Bash(maestri recall *)" "Bash(ls *)"'
 )
 
 # Presets that run in Maestro mode.
