@@ -24,8 +24,9 @@ presets=(
   # Edit(...) is the rule that covers a write and Read(...) a read, including a
   # command such as jq reading a file there. Path rules, not --add-dir, which
   # shows a trust prompt in every new session. Developer needs all of Bash.
-  "Developer|claude --agent developer:developer"
-  'QA|claude --agent qa:qa --permission-mode dontAsk --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Edit(//tmp/claude-$(id -u)/qa-*/**)" "Read(//tmp/claude-$(id -u)/qa-*/**)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
+  # Developer and QA run at medium effort to keep their sessions small.
+  "Developer|claude --agent developer:developer --effort medium"
+  'QA|claude --agent qa:qa --effort medium --permission-mode dontAsk --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Edit(//tmp/claude-$(id -u)/qa-*/**)" "Read(//tmp/claude-$(id -u)/qa-*/**)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
   'Designer|claude --agent designer:designer --permission-mode dontAsk --allowedTools "Skill(designer:review)" "Skill(designer:contract)"'
   # The CTO is a Maestro: it makes a floor per task and recruits one Developer
   # there, with the commands below allowed one by one. It runs with the global

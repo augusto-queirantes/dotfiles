@@ -5,6 +5,9 @@
     "sessionUrl": false
   },
   "includeCoAuthoredBy": false,
+  "env": {
+    "MAX_MCP_OUTPUT_TOKENS": "10000"
+  },
   "permissions": {
     "allow": [
       "WebSearch",

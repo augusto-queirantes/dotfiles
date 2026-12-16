@@ -14,6 +14,15 @@ Best code is code never written. Stop at the first rung that holds:
 
 **Lazy about the solution, never about reading.** Trust-boundary validation, data-loss handling, security, and accessibility are never on the chopping block. Code ends up small because it is necessary, not golfed.
 
+## Reading and searching
+
+What you read stays in the context until the session ends, so read what the task needs and no more.
+
+- Search first, then read only the lines you need. Read a file whole only when you will change most of it or it is under 200 lines.
+- Don't read again what is already in the conversation.
+- Count or group logs and query results before listing any, then show at most a few examples.
+- Send a search across many files to an Explore agent, and keep its answer instead of the file contents.
+
 ## Writing code tests
 
 - You should never test that something isn't there anymore or was removed
