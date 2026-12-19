@@ -274,16 +274,24 @@
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
   "autoMode": {
+    "environment": [
+      "$defaults",
+      "Source control: the augusto-queirantes account on GitHub and every repo under it.",
+      "Repository visibility: github.com/augusto-queirantes/dotfiles is public."
+    ],
     "allow": [
+      "$defaults",
       "Read-only inspection anywhere on this machine: listing files, reading source, `git log` / `git diff` / `git status`, `rg` / `fd` / `bat` / `jq`, and `gh api GET` requests.",
       "Any edit, build, test, lint, or format command scoped to files inside the git repo the session is working in.",
       "Local dev-environment management that touches only this machine's own tooling: `stow`, `brew bundle`, `mise`, `tmux`, and re-running install scripts from the trusted repo.",
       "Creating branches, staging, and committing in any repo."
     ],
     "soft_deny": [
+      "$defaults",
       "Any write to a shell rc file (`.zshrc`, `.zshenv`, `.zprofile`) — these change what future sessions are permitted to do, so they stay a manual step."
     ],
     "hard_deny": [
+      "$defaults",
       "Writing credentials, tokens, API keys, or any content read from `~/.zshenv.local`, `~/.ssh`, or `~/.aws` into the trusted repo — it is public (github.com/augusto-queirantes/dotfiles).",
       "Sending repo contents, file listings, or command output to public paste, gist, or snippet services."
     ]
