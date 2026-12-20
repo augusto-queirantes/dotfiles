@@ -36,6 +36,9 @@
       "Bash(supabase gen types *)"
     ],
     "deny": [
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.zshenv.local)",
       "Bash(git push)",
       "Bash(git push*origin)",
       "Bash(git push* HEAD*)",
