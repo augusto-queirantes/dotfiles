@@ -25,9 +25,9 @@ What you read stays in the context until the session ends, so read what the task
 
 ## Writing code tests
 
-- You should never test that something isn't there anymore or was removed
-- Examples description should be short, simple and straight foward
-- You should avoid every unnecesarry mock
+- Don't test that something was removed or is no longer there: that test passes forever and guards nothing.
+- Keep an example's description short and plain, so a failure names what broke.
+- Leave out any mock the test can run without: a mocked collaborator tests the mock, not the code.
 
 ## Production and destructive actions
 
