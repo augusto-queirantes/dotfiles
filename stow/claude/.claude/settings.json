@@ -222,6 +222,7 @@
   "outputStyle": "Simpler Answers",
   "sandbox": {
     "enabled": true,
+    "failIfUnavailable": true,
     "network": {
       "allowedDomains": [
         "linhaai.com.br",
