@@ -16,7 +16,7 @@ presets=(
   "Claude Light|claude --model sonnet --effort medium"
   "Claude Plan|claude --permission-mode plan"
   "Shell|"
-  # conclave's roles. QA and Designer run in dontAsk with only their own skills
+  # conclave's roles. QA runs in dontAsk with only its own skills
   # allowed: a skill's allowed-tools approve its commands for the turn that ran
   # it and anything else is refused, since a Bash(...) entry in a role's tools
   # grants all of Bash. QA also keeps its read-only browser commands between
@@ -27,7 +27,6 @@ presets=(
   # Developer and QA run at medium effort to keep their sessions small.
   "Developer|claude --agent developer:developer --effort medium"
   'QA|claude --agent qa:qa --effort medium --permission-mode dontAsk --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Edit(//tmp/claude-$(id -u)/qa-*/**)" "Read(//tmp/claude-$(id -u)/qa-*/**)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
-  'Designer|claude --agent designer:designer --permission-mode dontAsk --allowedTools "Skill(designer:review)" "Skill(designer:contract)"'
   # The CTO is a Maestro: it makes a floor per task and recruits one Developer
   # there, with the commands below allowed one by one. It runs with the global
   # "CTO" Maestri role, which starts it in <workspace>/.maestri/roles/<id>, so
@@ -45,7 +44,7 @@ maestros=("CTO")
 
 # Maestri ships the first three; the agents here run on Claude Code only.
 # Project Manager is the CTO's former name.
-unused=("Codex" "Antigravity" "OpenCode" "Project Manager")
+unused=("Codex" "Antigravity" "OpenCode" "Project Manager" "Designer")
 
 for entry in "${presets[@]}"; do
   name="${entry%%|*}"

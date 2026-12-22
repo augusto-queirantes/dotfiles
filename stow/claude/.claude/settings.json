@@ -204,7 +204,6 @@
     "typescript-lsp@claude-plugins-official": true,
     "datadog@claude-plugins-official": true,
     "qa@conclave": true,
-    "designer@conclave": true,
     "git-ops@conclave": true,
     "developer@conclave": true,
     "docker@conclave": true,

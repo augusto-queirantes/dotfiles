@@ -63,7 +63,7 @@ if command -v claude >/dev/null 2>&1; then
     claude plugin marketplace add augusto-queirantes/conclave ||
       echo "claude plugin marketplace add conclave failed — add it manually."
   fi
-  for plugin in developer@conclave designer@conclave qa@conclave project-manager@conclave datadog@claude-plugins-official; do
+  for plugin in developer@conclave qa@conclave project-manager@conclave datadog@claude-plugins-official; do
     if ! claude plugin list 2>/dev/null | grep -q "❯ $plugin$"; then
       echo "Installing $plugin..."
       claude plugin install "$plugin" --scope user || echo "claude plugin install $plugin failed — install it manually."
