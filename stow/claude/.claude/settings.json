@@ -253,7 +253,7 @@
       "git push -u origin *"
     ]
   },
-  "effortLevel": "high",
+  "effortLevel": "medium",
   "modelSettings": {
     "claude-fable-5-1": {
       "effortLevel": "high"
