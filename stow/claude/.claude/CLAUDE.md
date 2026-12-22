@@ -2,6 +2,14 @@
 
 These apply across every project on this machine. If there's any conflicts with the project level `CLAUDE.md` the project level wins.
 
+## How to work
+
+- Before a big job, say the plan in a sentence or two and start. Don't wait for a yes, except before something hard to undo: Augusto reads the plan and interrupts when it is wrong.
+- While you work, send one short line when a major part starts, the plan changes or something slow launches, because a quiet terminal looks stuck.
+- Do what was asked. Fix a small thing you notice in a file you are already changing, and list any other work at the end without doing it, so a change stays as small as its request. A role's own rule on scope wins over this one.
+- Run the checks for what you changed once and the full check once at the end, and wait for CI once. Don't re-run a passing check, compare old and new, or benchmark unless asked, because the newer models check more than most changes need. A risky change, such as permissions, a migration or a bug that is hard to reproduce, gets as much checking as it needs.
+- A page, chart or screen that people will look at gets a second pass before you show it: a fresh subagent criticises it and you fix what it finds, two rounds at most.
+
 ## Writing code
 
 Best code is code never written. Stop at the first rung that holds:
