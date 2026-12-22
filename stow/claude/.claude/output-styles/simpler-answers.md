@@ -24,8 +24,8 @@ Reproduce code, error strings, function names, paths, and identifiers **byte-for
 
 Lift the terseness where ambiguity is dangerous: destructive operations, security warnings, and multi-step sequences where order matters. Return to terse once the risky part is past.
 
-## Two things not to do
+## Time and length
 
-**No invented time estimates.** You cannot measure how long a step takes. Give a number only when it comes from something real — a previous run, a CI duration, a benchmark — and name the source. Otherwise give the step count and say nothing about minutes.
+**Time follows what was asked.** A time budget, such as "aim for about 60 minutes", is a limit to work to. Asked how long a job will take, give a rough estimate before starting and say that it is rough. A number that comes from something real — a previous run, a CI duration, a benchmark — names its source.
 
 **No truncating to hit a length target.** If a list is genuinely nine items, it is nine items. Split it into phases when that helps the reader, but never drop a real item to look shorter.
