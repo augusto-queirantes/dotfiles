@@ -1,0 +1,594 @@
+#!/usr/bin/env bash
+# memory-guard: keeps Maestri and everything it runs under a share of the
+# Mac's RAM, by measurement, not by instructions. A launchd user agent runs it
+# (install/memory-guard.sh); it runs outside Claude Code's sandbox, which is why
+# it can see and stop processes a sandboxed command cannot.
+#
+#   memory-guard [run]      sample every few seconds and act (what launchd runs)
+#   memory-guard status     totals per group, the limit, the slot, recent actions
+#   memory-guard --dry-run  one precise sample: what it would stop, and what it keeps
+#
+# What counts: the footprint (what top's MEM column shows, compressed memory
+# included; RSS hides it) of Maestri's process tree, Docker's processes, the
+# services macOS runs for them (Maestri's WebKit pages, Docker's VM: found with
+# the responsible pid, the call behind Activity Monitor's grouping), and the
+# orphans agents left (ppid 1, a dev server, test runner or headless browser
+# whose cwd or command line is inside a floor or a Claude worktree).
+# Over the limit, or the system itself nearly out of memory for several samples,
+# it stops, one step per sample: the current `heavy` job's process group, then
+# the other heavy processes of agents, biggest first. SIGTERM, a grace period,
+# SIGKILL, each after checking the pid's start time again. Orphans are reaped
+# after a grace period, limit or not. It never touches claude sessions, Maestri,
+# Docker and its containers, databases, shells, editors, the owner's own
+# browser or anything it cannot attribute to an agent; when unsure it logs and
+# leaves the process. Nothing else is killed, ever.
+set -u
+
+# ---- Limits and names: change them here and nowhere else ---------------------
+LIMIT_PCT=${MG_LIMIT_PCT:-70}                  # Maestri + Docker + orphans, as a % of RAM
+HEADROOM_MB=${MG_HEADROOM_MB:-2048}            # start gate = limit - this: room for one heavy job
+LEVEL_LOW=${MG_LEVEL_LOW:-10}                  # % of memory available that counts as nearly out
+LEVEL_SAMPLES=${MG_LEVEL_SAMPLES:-3}           # ...for this many samples in a row
+LEVEL_GATE=${MG_LEVEL_GATE:-20}                # no new heavy job below this % available
+SAMPLE_SECS=${MG_SAMPLE_SECS:-10}              # between samples while memory is comfortable
+FAST_SECS=${MG_FAST_SECS:-3}                   # between samples at or above the start gate
+GRACE_SECS=${MG_GRACE_SECS:-5}                 # SIGTERM to SIGKILL
+ORPHAN_GRACE_SECS=${MG_ORPHAN_GRACE_SECS:-120} # an orphan must be seen this long
+NOTIFY_EVERY_SECS=${MG_NOTIFY_EVERY_SECS:-1800}
+PRECISE_PCT=${MG_PRECISE_PCT:-60}     # measure footprints once the estimate passes this % of the limit
+PRECISE_EVERY=${MG_PRECISE_EVERY:-30} # ...and at least every this many samples
+RATIO=${MG_RSS_FACTOR:-1.5}           # footprint / RSS until measured (this Mac: 1.4)
+LOG_MAX_KB=${MG_LOG_MAX_KB:-256}
+RAM_MB=${MG_RAM_MB:-$(($(sysctl -n hw.memsize) / 1048576))}
+
+STATE_DIR=${MG_STATE_DIR:-$HOME/.local/state/memory-guard}
+GATE_FILE=${MEMORY_GUARD_STATE:-/private/tmp/claude/memory-guard.state}
+HEAVY_DIR=${HEAVY_DIR:-/private/tmp/claude/heavy}
+NOTIFY_CMD=${MG_NOTIFY_CMD:-osascript}
+
+# Attribution. Regexes (awk ERE) on the full command line, or on the cwd.
+export MG_ROOT_RE=${MG_ROOT_RE:-'/Maestri\.app/Contents/MacOS/Maestri$'}
+export MG_AGENT_RE=${MG_AGENT_RE:-'^-?([^ ]*/)?claude( |$)'}
+export MG_DOCKER_RE=${MG_DOCKER_RE:-'/Docker\.app/|com\.docker\.|OrbStack|(^|/)(colima|limactl)( |$)'}
+export MG_FLOOR_RE=${MG_FLOOR_RE:-'/\.maestri/floors/|/\.claude/worktrees/'}
+export MG_XPC_RE=${MG_XPC_RE:-'XPCServices/|Virtualization'}
+# A headless browser has no cwd worth reading; its profile dir in a Claude tmp
+# dir says whose it is.
+export MG_TMP_RE=${MG_TMP_RE:-'/tmp/claude-[0-9]+/'}
+# Known heavy processes.
+export MG_HEAVY_RE=${MG_HEAVY_RE:-'next-server|/next/dist/bin/next|node_modules/\.bin/(next|vite|vitest|jest|webpack|tsc|turbo|nodemon|playwright|cypress)|/(vite|vitest|jest|webpack|webpack-dev-server|turbo|nodemon|esbuild|playwright|cypress)/(bin|lib|dist)/|(^|[ /])(vite|vitest|jest|jest-worker|webpack|webpack-dev-server|esbuild|rspec|puma|pytest|uvicorn|gunicorn|nodemon|turbo|tsc)( |$)|typescript/lib/tsc\.js|bun (run |--[a-z-]+ )*(dev|build|start|test|typecheck)|rails (server|s)( |$)|--headless|chrome-headless-shell|ms-playwright/'}
+export MG_HEADLESS_RE=${MG_HEADLESS_RE:-'--headless|chrome-headless-shell|ms-playwright/'}
+# Never touched, whatever else matches.
+export MG_PROT_RE=${MG_PROT_RE:-'^-?([^ ]*/)?(claude|Maestri|zsh|bash|sh|dash|fish|tmux|login|nvim|vim|vi|emacs|postgres|mysqld|mariadbd|redis-server|mongod|containerd|dockerd|docker|rex)( |$)|Docker|com\.docker|Visual Studio Code|Code Helper|Cursor|/Zed|postgres:|claude-code|Rex Server'}
+export MG_BROWSER_RE=${MG_BROWSER_RE:-'Google Chrome|Chromium|Safari|Firefox|Zen\.app|/zen( |$)|Arc\.app|Brave|Microsoft Edge'}
+
+LOG=$STATE_DIR/log
+limit_mb=$((RAM_MB * LIMIT_PCT / 100))
+gate_mb=$((limit_mb - HEADROOM_MB))
+[ "$gate_mb" -lt 0 ] && gate_mb=0
+BASE_EPOCH=$(($(date +%s) - SECONDS)) # now = BASE_EPOCH + SECONDS: no date(1) per sample
+LOW_COUNT=0 SINCE_PRECISE=999 PRECISE=0 LEVEL=100 WORK=""
+
+now() { echo $((BASE_EPOCH + SECONDS)); }
+
+rotate() { # rotate <file>: keep one old copy once it passes LOG_MAX_KB
+  [ -f "$1" ] && [ "$(($(wc -c <"$1") / 1024))" -ge "$LOG_MAX_KB" ] && mv -f "$1" "$1.1"
+  return 0
+}
+
+log() {
+  mkdir -p "$STATE_DIR"
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
+  rotate "$LOG"
+  rotate "$STATE_DIR/launchd.err"
+}
+
+# --- measurement ---------------------------------------------------------------
+
+# One awk pass over `ps` (tree, RSS, start time), the footprints from
+# footprint(1) when measured, and two caches keyed by pid and start time: the
+# cwd of orphans and the responsible pid of launchd-spawned services. Prints:
+#   TOTAL <group> <mb> <count>   groups: maestri, docker, orphan
+#   CAND <pid> <mb> <kind> <ppid> <pgid> <start> <command>   it may stop these
+#   JOB <mb> <count> <protected> <foreign>   the processes in the heavy job's group:
+#                                  how many hold something it never stops, and how
+#                                  many are not descendants of the slot's holder
+#   TOP <mb> <pid> <command>       the biggest members, for the notification
+#   RATIO <footprint mb> <rss mb>  of the processes measured
+#   PID <pid> <rss mb>             every member (with LIST_PIDS=1)
+#   NEEDCWD <pid> <start> / NEEDRESP <pid> <start>   asks for another pass
+#   KEPT <group> <mb> <pid> <command>        members it keeps (with VERBOSE=1)
+# shellcheck disable=SC2016
+AWK_MEASURE='
+FILENAME == psf {
+  if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/) next
+  c = $0; sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "", c)
+  pid = $1; ppid[pid] = $2; pgid[pid] = $3; rss[pid] = $4 / 1024; cmd[pid] = c
+  ls[pid] = $5 "_" $6 "_" $7 "_" $8 "_" $9; pids[++np] = pid
+  next
+}
+FILENAME == fpf { if ($1 ~ /^[0-9]+$/) fp[$1] = $2 + 0; next }
+FILENAME == cwdf { split($0, a, "\t"); if (a[1] != "") { cl[a[1]] = a[2]; cc[a[1]] = a[3] } next }
+FILENAME == respf { split($0, a, "\t"); if (a[1] != "") { rl[a[1]] = a[2]; rr[a[1]] = a[3] + 0 } next }
+END {
+  root_re = ENVIRON["MG_ROOT_RE"]; agent_re = ENVIRON["MG_AGENT_RE"]; docker_re = ENVIRON["MG_DOCKER_RE"]
+  floor_re = ENVIRON["MG_FLOOR_RE"]; tmp_re = ENVIRON["MG_TMP_RE"]; heavy_re = ENVIRON["MG_HEAVY_RE"]
+  headless_re = ENVIRON["MG_HEADLESS_RE"]; prot_re = ENVIRON["MG_PROT_RE"]; browser_re = ENVIRON["MG_BROWSER_RE"]
+  xpc_re = ENVIRON["MG_XPC_RE"]; ratio = ENVIRON["MG_RATIO"] + 0
+  for (k = 1; k <= np; k++) { p = pids[k]; if (cmd[p] ~ root_re) root[p] = 1 }
+  for (k = 1; k <= np; k++) {
+    p = pids[k]; c = cmd[p]
+    inroot = 0; agent = 0; underinner = 0; x = ppid[p]; d = 0
+    if (p in root) inroot = 1
+    while (x > 1 && d < 64) {
+      if (x in root) inroot = 1
+      if (cmd[x] ~ agent_re) agent = 1
+      if (x == JOB_INNER) underinner = 1
+      x = ppid[x]; d++
+    }
+    slot = (JOB_PGID != "" && pgid[p] == JOB_PGID) || index(" " SLOT_PIDS " ", " " p " ") > 0
+    if (JOB_PGID != "" && pgid[p] == JOB_PGID) {
+      jm = (p in fp) ? fp[p] : rss[p] * ratio
+      jobmb += jm; jobn++
+      if (!underinner) jobforeign++
+      if (c ~ prot_re && c !~ /^-?([^ ]*\/)?(zsh|bash|sh|dash|fish)( |$)/) jobprot++
+    }
+    prot = (c ~ prot_re) || (c ~ browser_re && c !~ headless_re)
+    heavy = (c ~ heavy_re) && !prot
+    grp = ""
+    if (c ~ docker_re) grp = "docker"
+    else if (inroot) grp = "maestri"
+    else if (ppid[p] == 1 && !prot && !slot) {
+      # a service launchd runs on behalf of an app: ask who is responsible
+      if (c ~ xpc_re) {
+        if (rl[p] == ls[p]) {
+          r = rr[p]
+          if (r in root) grp = "maestri"
+          else if (r in cmd && cmd[r] ~ docker_re) grp = "docker"
+        } else print "NEEDRESP", p, ls[p]
+      }
+      if (grp == "" && (heavy || c ~ floor_re)) {
+        if (cl[p] == ls[p]) { if (cc[p] ~ floor_re || c ~ floor_re || (heavy && c ~ tmp_re)) grp = "orphan" }
+        else print "NEEDCWD", p, ls[p]
+      }
+    }
+    if (grp == "") continue
+    mem = (p in fp) ? fp[p] : rss[p] * ratio
+    if (p in fp) { fpsum += fp[p]; rsssum += rss[p] }
+    tot[grp] += mem; cnt[grp]++
+    if (list) printf "PID %s %.0f\n", p, rss[p]
+    cand = heavy && ((grp == "maestri" && agent) || grp == "orphan")
+    if (cand) printf "CAND %s %.0f %s %s %s %s %s\n", p, mem, (grp == "orphan" ? "orphan" : "agent"), ppid[p], pgid[p], ls[p], substr(c, 1, 90)
+    else if (verbose) printf "KEPT %s %.0f %s %s\n", grp, mem, p, substr(c, 1, 70)
+    for (s = 1; s <= 5; s++) if (mem > topmb[s] || !(s in topmb)) {
+      for (t = 5; t > s; t--) { topmb[t] = topmb[t - 1]; toppid[t] = toppid[t - 1]; topcmd[t] = topcmd[t - 1] }
+      topmb[s] = mem; toppid[s] = p; topcmd[s] = substr(c, 1, 60); break
+    }
+  }
+  for (g in tot) printf "TOTAL %s %.0f %d\n", g, tot[g], cnt[g]
+  if (JOB_PGID != "") printf "JOB %.0f %d %d %d\n", jobmb, jobn, jobprot, jobforeign
+  if (rsssum > 0) printf "RATIO %.0f %.0f\n", fpsum, rsssum
+  for (s = 1; s <= 5; s++) if (s in topmb) printf "TOP %.0f %s %s\n", topmb[s], toppid[s], topcmd[s]
+}
+'
+
+run_awk() { # run_awk <job pgid> <list pids: 1 or 0>
+  LC_ALL=C MG_RATIO=$RATIO awk -v psf="$WORK/ps" -v fpf="$WORK/fp" -v cwdf="$STATE_DIR/cwd" -v respf="$STATE_DIR/resp" -v JOB_PGID="$1" -v JOB_INNER="$SLOT_PID" -v SLOT_PIDS="$SLOT_PID $SLOT_LOCKF" -v list="$2" -v verbose="${VERBOSE:-0}" "$AWK_MEASURE" "$WORK/ps" "$WORK/fp" "$STATE_DIR/cwd" "$STATE_DIR/resp"
+}
+
+# resolve_needs <pass file>: answers NEEDCWD and NEEDRESP lines into the caches.
+# The responsible pid of a process (libquarantine's
+# responsibility_get_pid_responsible_for_pid) never changes, nor does what is
+# resolved here for a pid and start time, so each is asked once.
+resolve_needs() {
+  local k pid ls pids="" line cwd r
+  while read -r k pid ls; do
+    case $k in
+      NEEDCWD)
+        cwd=$(lsof -a -d cwd -p "$pid" -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)
+        printf '%s\t%s\t%s\n' "$pid" "$ls" "$cwd" >>"$STATE_DIR/cwd"
+        ;;
+      NEEDRESP) pids="$pids $pid:$ls" ;;
+    esac
+  done <"$1"
+  [ -n "$pids" ] && [ -x /usr/bin/python3 ] && {
+    # shellcheck disable=SC2086
+    for line in $(/usr/bin/python3 -I -c 'import ctypes, sys
+f = ctypes.CDLL("/usr/lib/system/libquarantine.dylib").responsibility_get_pid_responsible_for_pid
+for a in sys.argv[1:]:
+    print(a.split(":")[0] + ":" + str(f(int(a.split(":")[0]))))' $pids 2>/dev/null); do
+      pid=${line%%:*}
+      r=${line#*:}
+      ls=${pids#*" $pid:"}
+      ls=${ls%% *}
+      printf '%s\t%s\t%s\n' "$pid" "$ls" "$r" >>"$STATE_DIR/resp"
+    done
+  }
+  for k in cwd resp; do # the caches are small; start over when they grow
+    [ -f "$STATE_DIR/$k" ] && [ "$(wc -l <"$STATE_DIR/$k")" -gt 3000 ] && : >"$STATE_DIR/$k"
+  done
+  return 0
+}
+
+# footprints <pid file>: footprint(1) of the given pids into $WORK/fp as "pid MB"
+footprints() {
+  local args="" n=0 k p _r
+  : >"$WORK/fp"
+  : >"$WORK/fp.raw"
+  while read -r k p _r; do
+    args="$args -p $p"
+    n=$((n + 1))
+    if [ "$n" -ge 60 ]; then
+      # shellcheck disable=SC2086
+      footprint $args --noCategories >>"$WORK/fp.raw" 2>/dev/null
+      args="" n=0
+    fi
+  done <"$1"
+  # shellcheck disable=SC2086
+  [ -n "$args" ] && footprint $args --noCategories >>"$WORK/fp.raw" 2>/dev/null
+  awk 'match($0, /\[[0-9]+\]: [0-9]+-bit/) {
+      s = substr($0, RSTART + 1, RLENGTH); sub(/\].*/, "", s); pid = s
+      if (match($0, /Footprint: [0-9.]+ [KMG]?B/)) {
+        v = substr($0, RSTART + 11, RLENGTH - 11); split(v, a, " ")
+        x = a[1] + 0; if (a[2] == "KB") x /= 1024; else if (a[2] == "GB") x *= 1024; else if (a[2] == "B") x /= 1048576
+        print pid, x
+      }
+    }' "$WORK/fp.raw" >"$WORK/fp"
+  return 0
+}
+
+# measure <job pgid or empty> <force precise: 1 or 0>: the report in $WORK/report.
+# The cheap pass is one ps (RSS times the last measured footprint/RSS ratio).
+# The precise one adds footprint(1) for every process of the groups, about
+# 10 ms each. It runs when the estimate passes PRECISE_PCT of the limit, when
+# memory available is under the gate, every PRECISE_EVERY samples, and when asked.
+measure() {
+  local est=0 force=$2 k a b _c fps rsss
+  ps -axww -o pid=,ppid=,pgid=,rss=,lstart=,command= >"$WORK/ps" 2>/dev/null
+  : >"$WORK/fp"
+  touch "$STATE_DIR/cwd" "$STATE_DIR/resp"
+  run_awk "$1" 0 >"$WORK/pass"
+  if grep -q '^NEED' "$WORK/pass"; then
+    resolve_needs "$WORK/pass"
+    run_awk "$1" 0 >"$WORK/pass"
+  fi
+  while read -r k a b _c; do
+    [ "$k" = TOTAL ] && est=$((est + b))
+  done <"$WORK/pass"
+  SINCE_PRECISE=$((SINCE_PRECISE + 1))
+  PRECISE=0
+  if [ "$force" -eq 1 ] || [ $((est * 100)) -ge $((limit_mb * PRECISE_PCT)) ] || [ "$LEVEL" -lt "$LEVEL_GATE" ] || [ "$SINCE_PRECISE" -ge "$PRECISE_EVERY" ]; then
+    PRECISE=1 SINCE_PRECISE=0
+    run_awk "$1" 1 | grep '^PID ' >"$WORK/pids"
+    footprints "$WORK/pids"
+    run_awk "$1" 0 >"$WORK/pass"
+    while read -r k fps rsss; do
+      [ "$k" = RATIO ] && [ "$rsss" -gt 0 ] &&
+        RATIO=$(awk -v f="$fps" -v r="$rsss" 'BEGIN { x = f / r; if (x < 1) x = 1; if (x > 4) x = 4; printf "%.2f", x }')
+    done <"$WORK/pass"
+  fi
+  grep -v '^NEED' "$WORK/pass" >"$WORK/report"
+  return 0
+}
+
+mem_level() {
+  local l
+  l=$(sysctl -n kern.memorystatus_level 2>/dev/null)
+  case $l in '' | *[!0-9]*) echo 100 ;; *) echo "$l" ;; esac
+}
+
+# --- the heavy slot --------------------------------------------------------------
+
+# a pid's identity: its start time as one word (the same form as the report's)
+lst() { ps -o lstart= -p "$1" 2>/dev/null | awk '{print $1 "_" $2 "_" $3 "_" $4 "_" $5}'; }
+
+# holder_live: sets SLOT_PID, SLOT_PGID, SLOT_CMD when a heavy job holds the slot
+holder_live() {
+  SLOT_PID="" SLOT_PGID="" SLOT_CMD="" SLOT_LOCKF=""
+  [ -r "$HEAVY_DIR/holder" ] || return 1
+  local k v inner="" pgid="" start="" cmd="" lockf="" ls got
+  while IFS='=' read -r k v; do
+    case $k in inner) inner=$v ;; pgid) pgid=$v ;; start) start=$v ;; cmd) cmd=$v ;; lockf) lockf=$v ;; esac
+  done <"$HEAVY_DIR/holder"
+  case $inner$pgid$start$lockf in '' | *[!0-9]*) return 1 ;; esac
+  [ "$pgid" -gt 1 ] && [ "$inner" -gt 1 ] && [ "$pgid" -ne "$(ps -o pgid= -p $$ | tr -d ' ')" ] || return 1
+  kill -0 -- "-$pgid" 2>/dev/null || return 1
+  ls=$(ps -o lstart= -p "$inner" 2>/dev/null)
+  [ -n "$ls" ] || return 1
+  got=$(date -j -f '%a %b %e %T %Y' "$ls" +%s 2>/dev/null) || return 1
+  [ $((got - start)) -le 15 ] && [ $((start - got)) -le 15 ] || return 1
+  SLOT_PID=$inner SLOT_PGID=$pgid SLOT_CMD=$cmd SLOT_LOCKF=$lockf
+}
+
+# --- stopping --------------------------------------------------------------------
+
+# stop_items: reads "<kind> <pid> <start or pgid> <reason>" lines from stdin.
+# Everything gets SIGTERM, then whatever is still the same process after the
+# grace period gets SIGKILL. Identity (start time) is checked before each signal.
+stop_items() {
+  local kind pid id n=0 sent="" waited=0 line item alive
+  while read -r line; do
+    kind=${line%% *}
+    line=${line#* }
+    pid=${line%% *}
+    line=${line#* }
+    id=${line%% *}
+    if [ "$kind" = group ]; then
+      kill -0 -- "-$pid" 2>/dev/null || continue
+      holder_live && [ "$SLOT_PGID" = "$pid" ] || {
+        log "skip group $pid: the slot's holder is not the same any more"
+        continue
+      }
+      kill -TERM -- "-$pid" 2>/dev/null
+    else
+      [ "$(lst "$pid")" = "$id" ] || {
+        log "skip pid $pid: not the process selected (gone or pid reused)"
+        continue
+      }
+      kill -TERM "$pid" 2>/dev/null
+    fi
+    log "stop $kind $pid (SIGTERM): ${line#* }"
+    sent="$sent $kind|$pid|$id"
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] || return 0
+  while [ "$waited" -lt $((GRACE_SECS * 5)) ]; do
+    alive=0
+    for item in $sent; do
+      IFS='|' read -r kind pid _ <<<"$item"
+      if [ "$kind" = group ]; then
+        kill -0 -- "-$pid" 2>/dev/null && alive=1
+      else
+        kill -0 "$pid" 2>/dev/null && alive=1
+      fi
+    done
+    [ "$alive" -eq 0 ] && return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  for item in $sent; do
+    IFS='|' read -r kind pid id <<<"$item"
+    if [ "$kind" = group ]; then
+      kill -0 -- "-$pid" 2>/dev/null && holder_live && [ "$SLOT_PGID" = "$pid" ] && kill -KILL -- "-$pid" 2>/dev/null && log "stop group $pid (SIGKILL after ${GRACE_SECS}s)"
+    else
+      [ "$(lst "$pid")" = "$id" ] && kill -KILL "$pid" 2>/dev/null && log "stop pid $pid (SIGKILL after ${GRACE_SECS}s)"
+    fi
+  done
+  return 0
+}
+
+notify() { # notify <text>: at most once per NOTIFY_EVERY_SECS
+  local last=0 text
+  [ -r "$STATE_DIR/notified" ] && last=$(cat "$STATE_DIR/notified")
+  [ $(($(now) - last)) -ge "$NOTIFY_EVERY_SECS" ] || return 0
+  now >"$STATE_DIR/notified"
+  log "notify: $1"
+  if [ "$NOTIFY_CMD" = osascript ]; then
+    text=${1//[\"\\]/}
+    osascript -e "display notification \"$text\" with title \"memory-guard\"" >/dev/null 2>&1
+  else
+    "$NOTIFY_CMD" "$1" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# --- one sample ------------------------------------------------------------------
+
+# orphan_lines <act> <now> <candidate lines>: "stop" lines for orphans seen for
+# the grace period, and (act 0) "wait" lines for the others. The first sighting
+# of each pid and start time is remembered in $STATE_DIR/orphans.
+orphan_lines() {
+  local file=$STATE_DIR/orphans seen="" known="" l first age kind pid mem k ls rest
+  [ -r "$file" ] && known=$(cat "$file")
+  while read -r k pid mem kind _ _ ls rest; do
+    [ "$kind" = orphan ] || continue
+    first=""
+    for l in $known; do
+      case $l in "$pid|$ls|"*) first=${l##*|} ;; esac
+    done
+    [ -n "$first" ] || first=$2
+    seen="$seen$pid|$ls|$first
+"
+    age=$(($2 - first))
+    if [ "$age" -ge "$ORPHAN_GRACE_SECS" ]; then
+      echo "pid $pid $ls orphan $rest ($mem MB): orphaned for ${age}s in a floor or worktree"
+    elif [ "$1" -eq 0 ]; then
+      echo "wait $pid $ls orphan $rest ($mem MB): orphan seen ${age}s of ${ORPHAN_GRACE_SECS}s"
+    fi
+  done <<EOF
+$3
+EOF
+  [ "$1" -eq 1 ] && printf '%s' "$seen" >"$file"
+  return 0
+}
+
+# cycle <act: 1 or 0>: measure, publish the state, stop what is over. A status
+# or dry run (act 0) always measures precisely.
+cycle() {
+  local act=$1 maestri=0 docker=0 orphan=0 nm=0 nd=0 no=0 total level over low t job_pgid="" jobmb=0 jobn=0 jobprot=0 jobforeign=0 jobstop needed freed
+  local k a b c d cands="" tops="" stops="" pid mem kind pg id rest
+  holder_live && job_pgid=$SLOT_PGID
+  level=$(mem_level)
+  LEVEL=$level
+  measure "$job_pgid" $((1 - act))
+  while read -r k a b c d rest; do
+    case $k in
+      TOTAL) case $a in maestri) maestri=$b nm=$c ;; docker) docker=$b nd=$c ;; orphan) orphan=$b no=$c ;; esac ;;
+      JOB) jobmb=$a jobn=$b jobprot=$c jobforeign=$d ;;
+      CAND) cands="$cands$k $a $b $c $d $rest
+" ;;
+      TOP) tops="$tops$a MB ${c:+$c }${d:+$d }${rest}; " ;;
+    esac
+  done <"$WORK/report"
+  total=$((maestri + docker + orphan))
+  t=$(now)
+
+  over=0 low=0
+  [ "$total" -gt "$limit_mb" ] && over=1
+  if [ "$level" -lt "$LEVEL_LOW" ]; then LOW_COUNT=$((LOW_COUNT + 1)); else LOW_COUNT=0; fi
+  [ "$LOW_COUNT" -ge "$LEVEL_SAMPLES" ] && low=1
+
+  if [ "$act" -eq 1 ]; then
+    mkdir -p "${GATE_FILE%/*}" 2>/dev/null
+    printf 'epoch=%s\ntotal_mb=%s\nlimit_mb=%s\ngate_mb=%s\nlevel=%s\nlevel_gate=%s\nram_mb=%s\nmaestri_mb=%s\ndocker_mb=%s\norphan_mb=%s\nprecise=%s\n' \
+      "$t" "$total" "$limit_mb" "$gate_mb" "$level" "$LEVEL_GATE" "$RAM_MB" "$maestri" "$docker" "$orphan" "$PRECISE" >"$GATE_FILE.$$" && mv -f "$GATE_FILE.$$" "$GATE_FILE"
+  fi
+
+  # Orphans first: reaped after a grace period, whatever the total is.
+  stops=$(orphan_lines "$act" "$t" "$cands")
+
+  if [ "$over" -eq 1 ] || [ "$low" -eq 1 ]; then
+    needed=$((total - limit_mb))
+    [ "$over" -eq 0 ] && needed=1
+    jobstop=""
+    freed=0
+    # 1. the current heavy job's group
+    if [ -n "$job_pgid" ] && [ "$jobprot" -eq 0 ] && [ "$jobforeign" -eq 0 ] && [ "$jobn" -gt 0 ]; then
+      stops="${stops:+$stops
+}group $job_pgid $job_pgid heavy job '$SLOT_CMD' ($jobmb MB, $jobn processes): $total of $limit_mb MB, memory available $level%"
+      freed=$((freed + jobmb))
+      jobstop=1
+    elif [ -n "$job_pgid" ]; then
+      log "keep heavy job group $job_pgid: it is empty, holds a process this guard never stops, or holds one the slot's holder did not start (protected $jobprot, foreign $jobforeign, processes $jobn)"
+    fi
+    # 2. other heavy processes of agents, biggest first
+    if [ "$freed" -lt "$needed" ]; then
+      while read -r _ pid mem kind _ pg id rest; do
+        [ -n "$pid" ] || continue
+        [ -n "$jobstop" ] && [ "$pg" = "$job_pgid" ] && continue
+        case "
+$stops" in *"
+pid $pid "*) continue ;; esac
+        stops="${stops:+$stops
+}pid $pid $id $kind $rest ($mem MB): $total of $limit_mb MB, memory available $level%"
+        freed=$((freed + mem))
+        [ "$over" -eq 0 ] && break
+        [ "$freed" -ge "$needed" ] && break
+      done <<EOF
+$(printf '%s' "$cands" | sort -k3 -rn)
+EOF
+    fi
+    if [ -z "$stops" ] && [ "$act" -eq 1 ]; then
+      notify "Maestri and what it runs use $total of $limit_mb MB (${LIMIT_PCT}% of RAM), memory available ${level}%, and nothing is left that memory-guard may stop. Biggest: ${tops%; }"
+    fi
+  fi
+
+  if [ "$act" -eq 1 ]; then
+    [ -n "$stops" ] && printf '%s\n' "$stops" | stop_items
+  else
+    DRY_STOP=$stops
+  fi
+  LAST_TOTAL=$total LAST_LEVEL=$level LAST_OVER=$over LAST_LOW=$low
+  LAST_MAESTRI=$maestri LAST_DOCKER=$docker LAST_ORPHAN=$orphan LAST_NM=$nm LAST_ND=$nd LAST_NO=$no
+  return 0
+}
+
+# --- commands --------------------------------------------------------------------
+
+# running_pid: the pid of the guard loop, if one runs (the pid file can be stale after a crash or reboot)
+running_pid() {
+  local p
+  [ -r "$STATE_DIR/pid" ] || return 1
+  p=$(cat "$STATE_DIR/pid")
+  case $(ps -o command= -p "$p" 2>/dev/null) in *memory-guard*) echo "$p" ;; *) return 1 ;; esac
+}
+
+# self_cost: the cpu time this process and everything it ran has used, in $SELF
+self_cost() {
+  times >"$STATE_DIR/times"
+  SELF="cpu (shell user/sys, children user/sys) $(tr '\n' ' ' <"$STATE_DIR/times") over ${SECONDS}s; rss $(ps -o rss= -p $$ | tr -d ' ') KB"
+}
+
+run() {
+  local pid
+  mkdir -p "$STATE_DIR"
+  if pid=$(running_pid); then
+    echo "memory-guard: already running (pid $pid)" >&2
+    exit 1
+  fi
+  echo $$ >"$STATE_DIR/pid"
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/memory-guard.XXXXXX") || exit 1
+  trap 'self_cost; log "stop: $SELF"; rm -rf "$STATE_DIR/pid" "$WORK"; exit 0' INT TERM HUP
+  log "start: limit ${limit_mb} MB (${LIMIT_PCT}% of ${RAM_MB}), start gate ${gate_mb} MB, sample every ${SAMPLE_SECS}s (${FAST_SECS}s near the gate)"
+  local pause samples=0
+  while :; do
+    cycle 1
+    pause=$SAMPLE_SECS
+    { [ "${LAST_TOTAL:-0}" -ge "$gate_mb" ] || [ "${LAST_LEVEL:-100}" -lt "$LEVEL_GATE" ]; } && pause=$FAST_SECS
+    samples=$((samples + 1))
+    if [ $((samples % 360)) -eq 0 ]; then
+      self_cost
+      log "self: $SELF"
+    fi
+    sleep "$pause" &
+    wait $!
+  done
+}
+
+oneshot() { # oneshot <function>: a sample that acts on nothing, in a scratch dir
+  mkdir -p "$STATE_DIR"
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/memory-guard.XXXXXX") || exit 1
+  trap 'rm -rf "$WORK"' EXIT
+  cycle 0
+  "$1"
+}
+
+status() {
+  local pid
+  echo "RAM ${RAM_MB} MB; limit ${LIMIT_PCT}% = ${limit_mb} MB; start gate ${gate_mb} MB (limit minus ${HEADROOM_MB} MB for one job)"
+  echo "maestri  ${LAST_MAESTRI} MB  (${LAST_NM} processes: its tree and its services)"
+  echo "docker   ${LAST_DOCKER} MB  (${LAST_ND} processes)"
+  echo "orphans  ${LAST_ORPHAN} MB  (${LAST_NO} processes agents left in floors)"
+  echo "total    ${LAST_TOTAL} MB = $((LAST_TOTAL * 100 / RAM_MB))% of RAM; over limit: $([ "$LAST_OVER" -eq 1 ] && echo yes || echo no)"
+  echo "memory available ${LAST_LEVEL}% (nothing new starts below ${LEVEL_GATE}%; stops jobs below ${LEVEL_LOW}% for ${LEVEL_SAMPLES} samples)"
+  if holder_live; then
+    echo "slot     held by $SLOT_CMD (pid $SLOT_PID, group $SLOT_PGID)"
+  else
+    echo "slot     free"
+  fi
+  if pid=$(running_pid); then
+    echo "guard    running: pid $pid, $(ps -o etime=,cputime=,rss= -p "$pid" | tr -s ' ') (age, cpu time of the loop itself, rss KB)"
+  else
+    echo "guard    not running"
+  fi
+  echo "recent actions:"
+  grep -E ' (stop|skip|keep|notify)' "$LOG" 2>/dev/null | tail -n 8 | sed 's/^/  /'
+  return 0
+}
+
+dry_run() {
+  echo "limit ${limit_mb} MB, start gate ${gate_mb} MB; maestri ${LAST_MAESTRI} + docker ${LAST_DOCKER} + orphans ${LAST_ORPHAN} = ${LAST_TOTAL} MB; memory available ${LAST_LEVEL}%"
+  echo "over the limit: $([ "$LAST_OVER" -eq 1 ] && echo yes || echo no); system nearly out of memory: $([ "$LAST_LOW" -eq 1 ] && echo yes || echo no)"
+  if [ -n "$DRY_STOP" ]; then
+    echo "would stop now:"
+    echo "$DRY_STOP" | grep -v '^wait ' | sed 's/^/  /'
+    echo "orphans waiting out their ${ORPHAN_GRACE_SECS}s grace:"
+    echo "$DRY_STOP" | grep '^wait ' | sed 's/^/  /'
+  else
+    echo "would stop now: nothing"
+  fi
+  echo "heavy processes it may stop when over the limit (biggest first):"
+  grep '^CAND ' "$WORK/report" | sort -k3 -rn | awk '{c=""; for(i=8;i<=NF;i++) c=c" "$i; printf "  pid %s  %s MB  %s  %s\n", $2, $3, $4, c}'
+  echo "kept, never stopped (the biggest members of the groups):"
+  grep '^KEPT ' "$WORK/report" | sort -k3 -rn | head -n 12 | awk '{c=""; for(i=5;i<=NF;i++) c=c" "$i; printf "  pid %s  %s MB  %s  %s\n", $4, $3, $2, c}'
+  return 0
+}
+
+[ -n "${MG_SOURCE_ONLY:-}" ] && return 0 # the tests source the functions
+
+case ${1:-run} in
+  run) run ;;
+  status)
+    VERBOSE=0
+    oneshot status
+    ;;
+  --dry-run | dry-run)
+    VERBOSE=1
+    oneshot dry_run
+    ;;
+  -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+  *)
+    echo "usage: memory-guard [run|status|--dry-run]" >&2
+    exit 2
+    ;;
+esac
