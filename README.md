@@ -74,12 +74,27 @@ dotfiles/
 │   ├── git/.gitconfig + .gitignore_global
 │   ├── mise/.config/mise/config.toml
 │   └── claude/.claude/    # Claude Code: settings, CLAUDE.md, output style
+├── maestri/roles/        # Maestri role prompts: project-cto, tech-support, cmo
 └── bin/                  # personal scripts → ~/.local/bin
     ├── claude-guard      # Claude Code PreToolUse hook: no force pushes; only the CTO merges
     ├── git-protect-main  # global pre-push hook: no pushes to main/master
-    ├── maestri-presets   # Maestri agent presets; run from a Maestro terminal
+    ├── maestri-presets   # Maestri presets and roles; run from a Maestro terminal
     └── tmux-sessionizer
 ```
+
+## Maestri workspaces
+
+`bin/maestri-presets` applies the Maestri presets and the three global roles in
+`maestri/roles/` (Project CTO, Tech Support, CMO). Run it from a Maestro
+terminal; a role that terminals are using is skipped, with a line saying so,
+until you rerun it with `--restart` (writing a role restarts its terminals and
+loses their chat). It also removes the earlier CTO, Engineer and QA roles and
+the Developer and QA presets once nothing uses them.
+
+A workspace is a Project CTO on Ground plus any other role it needs (Tech
+Support, CMO). The CTO picks the agents and skills itself: code changes get a
+floor with a plain Claude, other work gets subagents or a Claude beside it on
+Ground, and chores that come back become Maestri routines.
 
 ## Stack
 

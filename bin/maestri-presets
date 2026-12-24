@@ -1,12 +1,41 @@
 #!/usr/bin/env bash
-# Applies the Maestri agent presets. Maestri keeps presets in its own store and
-# syncs them between Macs; this is the record of what they should be. Run it
-# from a Maestro terminal (the preset commands are Maestro only). Safe to rerun.
+# Applies the Maestri agent presets and global roles. Maestri keeps them in its
+# own store and syncs them between Macs; this is the record of what they should
+# be. Run it from a Maestro terminal (the commands are Maestro only). Safe to
+# rerun. `--restart` also applies a role's new text while terminals use it.
 # Model, effort and permission mode come from ~/.claude/settings.json unless a
 # preset's command overrides them.
 set -euo pipefail
 
 m="${MAESTRI_CLI:-maestri}"
+restart=off
+[[ "${1:-}" == "--restart" ]] && restart=on
+
+# The script is run through a symlink in ~/.local/bin.
+repo="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+
+# Global roles, name|file. The prompts live in maestri/roles/.
+roles=(
+  "Project CTO|project-cto.md"
+  "Tech Support|tech-support.md"
+  "CMO|cmo.md"
+)
+
+# The first workspace roles and the presets built on them, replaced by the
+# roles above and the plain "Claude Code" preset.
+oldroles=("CTO" "Engineer" "QA")
+oldpresets=("Developer" "QA")
+
+# True when a terminal still uses the role. This does not match "Project CTO"
+# when asked about "CTO": the name is quoted in the listing.
+role_in_use() {
+  "$m" role list | awk -v n="\"$1\"" 'index($0, n) && /in use by [1-9][0-9]* terminal/ { f = 1 } END { exit !f }'
+}
+
+# `role show` prints "Role: <name>", a blank line, then the prompt.
+role_text() {
+  "$m" role show "$1" | tail -n +3
+}
 
 # name|command ("" is a plain shell). A $(...) stays literal here: the login
 # shell Maestri starts each preset in expands it.
@@ -16,27 +45,19 @@ presets=(
   "Claude Light|claude --model sonnet --effort medium"
   "Claude Plan|claude --permission-mode plan"
   "Shell|"
-  # conclave's roles. QA runs in dontAsk with only its own skills
-  # allowed: a skill's allowed-tools approve its commands for the turn that ran
-  # it and anything else is refused, since a Bash(...) entry in a role's tools
-  # grants all of Bash. QA also keeps its read-only browser commands between
-  # turns, and may read and write its run folders, $TMPDIR/qa-*, in any turn:
-  # Edit(...) is the rule that covers a write and Read(...) a read, including a
-  # command such as jq reading a file there. Path rules, not --add-dir, which
-  # shows a trust prompt in every new session. Developer needs all of Bash.
-  # Developer and QA run at medium effort to keep their sessions small.
-  "Developer|claude --agent developer:developer --effort medium"
-  'QA|claude --agent qa:qa --effort medium --permission-mode dontAsk --allowedTools "Skill(qa:tech)" "Skill(qa:user)" "Skill(qa:report)" "Edit(//tmp/claude-$(id -u)/qa-*/**)" "Read(//tmp/claude-$(id -u)/qa-*/**)" "Bash(agent-browser:*)" "Bash(lighthouse:*)" "Bash(html-validate:*)" "Bash(modern-web-guidance:*)" "Bash(jq:*)" "Bash(printenv TMPDIR)" "Bash(mkdir -p:*)"'
-  # The CTO is a Maestro: it makes a floor per task and recruits one Developer
-  # there, with the commands below allowed one by one. It runs with the global
-  # "CTO" Maestri role, which starts it in <workspace>/.maestri/roles/<id>, so
-  # ../../.. is the workspace's directory: a Read(...) rule lets it read there,
-  # not --add-dir, which shows a trust prompt in every new session. It always
-  # runs in auto mode, so it can question you; the allow rules skip the
-  # classifier for the hand-off and its merges. Its git fetch, worktree add and
-  # push go through the classifier: a Bash(git -C * ...) rule allows any option
-  # at its * (force pushes stay denied in settings.json).
-  'CTO|claude --agent cto:cto --permission-mode auto --allowedTools "Read(/$(cd ../../.. && pwd)/**)" "Skill(cto:plan)" "Skill(cto:task)" "Skill(cto:assign)" "Skill(cto:validate)" "Skill(cto:merge)" "Skill(cto:move)" "Skill(cto:status)" "Skill(maestri)" "Skill(maestri-chat)" "Skill(maestri-manager)" "Skill(maestri-workspace)" "Bash(maestri list)" "Bash(maestri floor list)" "Bash(maestri floor status *)" "Bash(maestri floor create *)" "Bash(maestri recruit *)" "Bash(maestri ask *)" "Bash(maestri check *)" "Bash(maestri note create *)" "Bash(maestri note read *)" "Bash(maestri note write *)" "Bash(maestri notify *)" "Bash(maestri say *)" "Bash(maestri recall *)" "Bash(ls *)"'
+  # The CTO is a Maestro: it coordinates its workspace from Ground and chooses
+  # the agents and skills itself. It answers or uses subagents for most work,
+  # makes a floor per code change and recruits a plain "Claude Code" there,
+  # and creates routines for chores that come back, with the commands below
+  # allowed one by one (see maestri/roles/project-cto.md). It runs with the
+  # global "Project CTO" Maestri role, which starts it in
+  # <workspace>/.maestri/roles/<id>, so ../../.. is the workspace's directory:
+  # a Read(...) rule lets it read there, not --add-dir, which shows a trust
+  # prompt in every new session. It always runs in auto mode, so it can
+  # question you; the allow rules skip the classifier for the hand-off and its
+  # merges. Its git fetch and push go through the classifier. Deleting or
+  # landing a floor is not allowed on purpose: it asks you first.
+  'CTO|claude --agent cto:cto --permission-mode auto --allowedTools "Read(/$(cd ../../.. && pwd)/**)" "Skill(cto:plan)" "Skill(cto:task)" "Skill(cto:assign)" "Skill(cto:validate)" "Skill(cto:merge)" "Skill(cto:move)" "Skill(cto:status)" "Skill(maestri)" "Skill(maestri-chat)" "Skill(maestri-manager)" "Skill(maestri-workspace)" "Skill(maestri-routines)" "Bash(maestri list)" "Bash(maestri floor list)" "Bash(maestri floor status *)" "Bash(maestri floor create *)" "Bash(maestri routine list)" "Bash(maestri routine create *)" "Bash(maestri recruit *)" "Bash(maestri ask *)" "Bash(maestri check *)" "Bash(maestri note create *)" "Bash(maestri note read *)" "Bash(maestri note write *)" "Bash(maestri notify *)" "Bash(maestri say *)" "Bash(maestri recall *)" "Bash(ls *)"'
 )
 
 # Presets that run in Maestro mode.
@@ -45,6 +66,21 @@ maestros=("CTO")
 # Maestri ships the first three; the agents here run on Claude Code only.
 # Project Manager is the CTO's former name.
 unused=("Codex" "Antigravity" "OpenCode" "Project Manager" "Designer")
+
+for entry in "${roles[@]}"; do
+  name="${entry%%|*}"
+  file="$repo/maestri/roles/${entry#*|}"
+  if ! "$m" role show "$name" >/dev/null 2>&1; then
+    "$m" role create "$name" "$(cat "$file")" --scope global
+  elif [[ "$(role_text "$name")" != "$(cat "$file")" ]]; then
+    # `role write` restarts every terminal using the role and loses its chat.
+    if [[ "$restart" == off ]] && role_in_use "$name"; then
+      echo "skipped role $name: a terminal uses it; rerun with --restart to apply" >&2
+    else
+      "$m" role write "$name" "$(cat "$file")"
+    fi
+  fi
+done
 
 for entry in "${presets[@]}"; do
   name="${entry%%|*}"
@@ -67,3 +103,23 @@ for name in "${unused[@]}"; do
 done
 
 "$m" preset list
+
+# Retire the old way. A running CTO still uses the old "CTO" role and recruits
+# from the old presets, so a role goes only when no terminal uses it (delete
+# without --force refuses otherwise) and the old presets only after the old
+# "CTO" role is gone.
+for name in "${oldroles[@]}"; do
+  if "$m" role show "$name" >/dev/null 2>&1 && ! "$m" role delete "$name"; then
+    echo "kept old role $name: a terminal still uses it; rerun when it is closed" >&2
+  fi
+done
+
+if ! "$m" role show "CTO" >/dev/null 2>&1; then
+  for name in "${oldpresets[@]}"; do
+    if "$m" preset show "$name" >/dev/null 2>&1; then
+      "$m" preset delete "$name"
+    fi
+  done
+fi
+
+"$m" role list
