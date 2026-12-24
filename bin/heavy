@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# heavy <command...>: the one machine-wide slot for heavy work (dev servers,
+# builds, test runs, browsers), across every workspace and floor.
+#
+#   heavy bun run build          waits for the slot, runs, releases it
+#   heavy 'cd web && bun dev'    one quoted string runs through bash -c
+#   heavy --status               who holds the slot
+#   heavy --check                would a job start now? (exit 3 = memory too high)
+#
+# The slot is a kernel lock (lockf(1)) on a file in /private/tmp/claude, the
+# one place a sandboxed Bash command and an unsandboxed process both reach, so
+# the lock is seen across them. It frees itself when its holder dies. The job
+# runs in its own process group, and everything in that group goes down with
+# the slot: when the job ends, on Ctrl-C or SIGTERM, when the holder is killed
+# (a reaper process notices within a second), and at the lease. Output, exit
+# code and stdin pass through. Exit codes: the job's own; 75 slot busy for the
+# whole wait; 3 refused by the memory gate; 124 lease ended; 127 no such command.
+#
+# A `heavy` inside a heavy job runs its command directly: the slot is held.
+# Only lockf, perl (setpgrp) and sysctl are used, and no ps, so it works in
+# Claude Code's sandbox. memory-guard reads the holder record and enforces the
+# memory limit; this script only reads the guard's state file for the gate.
+set -u
+
+DIR=${HEAVY_DIR:-/private/tmp/claude/heavy}
+LOCK=$DIR/slot.lock
+RECORD=$DIR/holder
+GUARD_STATE=${MEMORY_GUARD_STATE:-/private/tmp/claude/memory-guard.state}
+WAIT=${HEAVY_WAIT:-90}     # seconds to wait for the slot: under a tool call's 120 s
+LEASE=${HEAVY_LEASE:-1200} # seconds a job may hold the slot (20 min)
+GRACE=${HEAVY_GRACE:-5}    # seconds between SIGTERM and SIGKILL
+STATE_MAX_AGE=60           # a guard state older than this is not trusted
+POLL=1                     # reaper period
+
+die() {
+  echo "heavy: $1" >&2
+  exit "${2:-1}"
+}
+
+field() { sed -n "s/^$1=//p" "$RECORD" 2>/dev/null | head -n 1; }
+
+describe_holder() {
+  local start now
+  start=$(field start)
+  now=$(date +%s)
+  echo "$(field cmd) (in $(field cwd), pid $(field inner), group $(field pgid), running ${start:+$((now - start))}s of its $(field lease)s lease)"
+}
+
+slot_busy() { ! lockf -k -t 0 "$LOCK" true 2>/dev/null; }
+
+# Over the start gate? Reads the state memory-guard writes every sample.
+check_gate() {
+  [ -n "${HEAVY_NO_GATE:-}" ] && return 0
+  [ -r "$GUARD_STATE" ] || return 0
+  local k v epoch=0 total=0 gate=0 limit=0 lgate=0 level now
+  while IFS='=' read -r k v; do
+    case $k in
+      epoch) epoch=$v ;;
+      total_mb) total=$v ;;
+      gate_mb) gate=$v ;;
+      limit_mb) limit=$v ;;
+      level_gate) lgate=$v ;;
+    esac
+  done <"$GUARD_STATE"
+  now=$(date +%s)
+  level=$(sysctl -n kern.memorystatus_level 2>/dev/null)
+  case $level in '' | *[!0-9]*) level=100 ;; esac # unreadable (some sandboxes): unknown
+  if [ $((now - epoch)) -le "$STATE_MAX_AGE" ] && [ "$total" -ge "$gate" ] && [ "$gate" -gt 0 ]; then
+    die "not started: Maestri and everything it runs use ${total} MB of the ${limit} MB limit, and a job needs headroom (start gate ${gate} MB), so it would be stopped. Stop the servers and browsers you no longer need, dismiss finished agents, wait, then run it again." 3
+  fi
+  if [ "$level" -lt "$lgate" ]; then
+    die "not started: the Mac has ${level}% memory available (gate ${lgate}%). Stop what you no longer need, wait, then run it again." 3
+  fi
+}
+
+# Stop a process group: signal $1, wait up to GRACE for it to empty, SIGKILL.
+stop_group() {
+  local sig=$1 pgid=$2 i=0
+  kill "-$sig" -- "-$pgid" 2>/dev/null || return 0
+  while kill -0 -- "-$pgid" 2>/dev/null && [ "$i" -lt $((GRACE * 10)) ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -KILL -- "-$pgid" 2>/dev/null
+  return 0
+}
+
+# Reaper, in a group of its own, so it survives the holder being killed -9:
+# stops the job group when the lockf, the heavy that started it or the holder
+# is gone, or at the lease. It does not outlive the group it watches.
+reap() {
+  local lockf_pid=$1 inner=$2 pgid=$3 lease=$4 token=$5 left=$4
+  while :; do
+    sleep "$POLL"
+    left=$((left - POLL))
+    kill -0 -- "-$pgid" 2>/dev/null || exit 0
+    if [ "$left" -le 0 ]; then
+      echo "heavy: the ${lease}s lease ended: stopping the job (pid group $pgid)." >&2
+      : >"$DIR/lease.$token"
+      stop_group TERM "$pgid"
+      exit 0
+    fi
+    if ! kill -0 "$lockf_pid" 2>/dev/null || ! kill -0 "$inner" 2>/dev/null; then
+      stop_group TERM "$pgid"
+      exit 0
+    fi
+  done
+}
+
+# Holder, run by lockf with the lock held. Its parent is the lockf process,
+# which is the heavy the caller started (it exec'd into lockf).
+hold() {
+  local lockf_pid=$PPID start token pgid reaper rc sig
+  check_gate
+  start=$(date +%s)
+  token=$$.$start
+  {
+    echo "lockf=$lockf_pid"
+    echo "inner=$$"
+    echo "start=$start"
+    echo "lease=$LEASE"
+    echo "cwd=$PWD"
+    echo "cmd=$(printf %s "$*" | tr "\n" " ")"
+  } >"$RECORD.$$" && mv -f "$RECORD.$$" "$RECORD"
+  export HEAVY_HOLDER=$token
+  # setpgrp makes the job its own group leader: its pid is the group id.
+  if [ -t 0 ]; then
+    perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or do { print STDERR "heavy: $ARGV[0]: $!\n"; exit 127 }' -- "$@" </dev/null &
+  else
+    perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or do { print STDERR "heavy: $ARGV[0]: $!\n"; exit 127 }' -- "$@" <&0 &
+  fi
+  pgid=$!
+  echo "pgid=$pgid" >>"$RECORD"
+  perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV' -- "$0" --reap "$lockf_pid" $$ "$pgid" "$LEASE" "$token" </dev/null &
+  reaper=$!
+  for sig in INT TERM HUP; do
+    # shellcheck disable=SC2064
+    trap "stop_group $sig $pgid" "$sig"
+  done
+  wait "$pgid"
+  rc=$?
+  while [ "$rc" -gt 128 ] && kill -0 "$pgid" 2>/dev/null; do # interrupted by a signal we forwarded
+    wait "$pgid"
+    rc=$?
+  done
+  stop_group TERM "$pgid" # anything the job left behind
+  kill -TERM -- "-$reaper" 2>/dev/null
+  if [ -e "$DIR/lease.$token" ]; then
+    rm -f "$DIR/lease.$token"
+    exit 124
+  fi
+  exit "$rc"
+}
+
+case ${1:-} in
+  --hold)
+    shift
+    hold "$@"
+    ;;
+  --reap)
+    shift
+    reap "$@"
+    ;;
+  --check)
+    check_gate
+    exit 0
+    ;;
+  --status)
+    if [ -r "$RECORD" ] && slot_busy; then
+      echo "held by $(describe_holder)"
+    else
+      echo "free"
+    fi
+    exit 0
+    ;;
+  -h | --help | "")
+    sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
+
+# A heavy job's own children run directly: the slot is theirs.
+if [ -n "${HEAVY_HOLDER:-}" ] && [ "$(field inner).$(field start)" = "$HEAVY_HOLDER" ] && slot_busy; then
+  exec "$@"
+fi
+
+# One quoted string with spaces is a shell command line.
+if [ $# -eq 1 ] && [[ $1 == *[[:space:]]* ]]; then
+  set -- bash -c "$1"
+fi
+
+[ -d "$DIR" ] || { mkdir -p "$DIR" && chmod 700 "$DIR"; } || die "cannot create $DIR"
+[ -O "$DIR" ] || die "$DIR is not yours; refusing to use it"
+
+check_gate
+# Wait for the slot in a plain loop, so a signal to this process works; the
+# blocking lock itself is taken by the exec below, which this process becomes.
+deadline=$((SECONDS + WAIT))
+if slot_busy; then
+  echo "heavy: the slot is held by $(describe_holder); waiting up to ${WAIT}s." >&2
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  while slot_busy; do
+    [ "$SECONDS" -ge "$deadline" ] && die "the slot stayed busy for ${WAIT}s. It is held by $(describe_holder). Wait for it, or ask whoever owns it to stop it." 75
+    sleep 0.5
+  done
+  trap - INT TERM HUP
+fi
+exec lockf -k -t 5 "$LOCK" "$0" --hold "$@"
