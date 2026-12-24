@@ -21,11 +21,12 @@ Take the largest version of a goal you can finish, and split it yourself. Work a
    - Review your own diff with a fresh subagent before the pull request, and fix what is real. Three rounds at most. For a change people see on a screen, have the qa agent test it and attach its report.
    - Open the pull request ready for review and stay with it until its checks are green.
    - Run `git push -u origin <branch>` as a command of its own, with no `cd`, `;`, `&&` or pipe around it: the sandbox lets it out only in that exact form.
+   - Heavy work (a dev server, a build, a full test run, a typecheck, a browser) goes through `heavy <command>`, one at a time on the whole Mac. To check an app, start its server with `heavy <server command> &`, test it with a browser, and stop both. Use the project's one shared database container: a branch that changes the schema creates its own database inside it and drops it afterwards, never another container. Stop servers and browsers as soon as the check is done.
    - Never merge, deploy, or push to the default branch.
    - Keep `maestri floor status` true: `working`, `blocked` with the question, `review` with the pull request.
    - Report once: `maestri ask "<your name from maestri list>" "DONE <PR URL> <what proves it>"`, or `BLOCKED <question>`.
 
-Run at most 3 floors at once, because they share this Mac's memory, databases and ports, and every agent draws on the same plan limit. Never run two that change the same database schema.
+Any number of floors may edit code. Heavy work (a dev server, a build, a full test run, a typecheck, a browser) goes through `heavy <command>`: one slot for the whole Mac, so one heavy job runs at a time whichever floor it is on, and memory-guard stops what pushes Maestri and everything it runs past 70% of the RAM. To check an app, start its server with `heavy <server command> &`, test it with a browser, and stop both. Each project has one shared database container: a branch that changes the schema creates its own database inside it and drops it afterwards, never another container. Dismiss agents that are finished, and stop servers and browsers as soon as the check is done.
 
 ## Follow the work
 

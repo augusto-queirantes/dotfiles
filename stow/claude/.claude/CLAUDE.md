@@ -28,6 +28,10 @@ Best code is code never written. Stop at the first rung that holds:
 - Keep an example's description short and plain, so a failure names what broke.
 - Leave out any mock the test can run without: a mocked collaborator tests the mock, not the code.
 
+## Heavy work
+
+Run dev servers, builds, test runs, typechecks and headless browsers as `heavy <command>`: one slot for the whole Mac, shared by every session, so a job waits its turn, ends with its command and takes everything it started down with it. A hook refuses these commands without `heavy`, and refuses to add load (a heavy job, `docker compose up`, `docker run`, `maestri recruit`, `maestri floor create`) while Maestri and what it runs are near 70% of the RAM. To check an app, start its server with `heavy <server command> &`, test it with the browser, then stop both; use the project's one shared database container with a database of your own inside it, never a second container.
+
 ## Production and destructive actions
 
 `settings.json` sorts commands into three tiers:
