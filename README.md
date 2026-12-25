@@ -120,12 +120,18 @@ Docker) at or under 70% of RAM, enforced by the machine:
 - `bin/claude-guard` (the PreToolUse hook every session already runs) refuses
   heavy commands not run through `heavy`, and, near the limit, anything that
   adds load: heavy jobs, `docker compose up`, `docker run`, `docker start`,
-  `maestri recruit`, `maestri floor create|load`.
+  `maestri recruit`, `maestri floor create|load`, `agent-browser open` (and
+  `batch`, `a11y`, `vitals`, which launch a browser). `close`, `get`, `snapshot`
+  and the rest always pass.
 - `bin/memory-guard` is a launchd agent (`make guard`) that measures footprints
   (compressed memory included) of Maestri's tree, Docker, Maestri's WebKit
-  pages and what agents left orphaned in floors, and above the limit stops the
-  current `heavy` job, then other agent dev servers, builds, test runners and
-  headless browsers. It never touches claude sessions, Maestri, Docker,
+  pages, what agents left orphaned in floors and the browsers QA drives (an
+  `agent-browser` daemon and everything under it, found by descent from the
+  daemon, so your own Chrome windows are never counted), and above the limit
+  stops the current `heavy` job, then other agent dev servers, builds, test
+  runners and headless browsers (a daemon and its browser as one unit). An
+  `agent-browser` daemon tree older than `MG_BROWSER_MAX_SECS` (60 minutes) is
+  stopped as forgotten, limit or not. It never touches claude sessions, Maestri, Docker,
   databases, shells, editors, your own browser or anything it cannot attribute
   to an agent. `memory-guard status` shows totals, the slot and recent actions;
   `memory-guard --dry-run` shows what it would stop. The limits are named

@@ -8,7 +8,7 @@
 # - heavy work (dev servers, builds, test runs, headless browsers) that is not
 #   run through `heavy`, the one machine-wide slot (bin/heavy);
 # - anything that adds load (a heavy job, docker run/up/start, maestri recruit,
-#   maestri floor create|load) while memory-guard says Maestri and what it runs
+#   maestri floor create|load, agent-browser open and the like) while memory-guard says Maestri and what it runs
 #   are near the memory limit (`heavy --check` reads its state file).
 # The session's agent comes from Claude Code's hook input, not from the
 # command, so a session cannot claim to be the CTO. Exit 2 refuses the call.
@@ -201,11 +201,36 @@ pm_heavy() {
   return 1
 }
 
-# load_adding <words>: starts containers or agents.
+# ab_launches <args after agent-browser>: does the command open a browser? Any
+# command on a session with no browser starts the daemon and Chrome, but the
+# ones that need a page to exist are the ones that open it: open (goto,
+# navigate), batch, the audits that take a url, chat and mcp. close, get,
+# snapshot, click and the rest only use a browser that is already there.
+# Options come first; those that take a value are skipped with it.
+ab_launches() {
+  local t
+  while [[ $# -gt 0 ]]; do
+    t=$1
+    shift
+    case $t in
+      --*=*) ;;
+      --session | --namespace | --profile | --restore | --restore-save | --restore-check-url | --restore-check-text | --restore-check-fn | --session-name | --state | --headers | --executable-path | --extension | --init-script | --enable | --args | --user-agent | --proxy | --proxy-bypass | --ca-cert | -p | --provider | --device | --screenshot-dir | --screenshot-quality | --screenshot-format | --input-mode | --cdp | --cdp-headers | --color-scheme | --download-path | --max-output | --allowed-domains | --capture | --action-policy | --confirm-actions | --idle-timeout | --engine | --model | --config | --hide-scrollbars)
+        [[ $# -gt 0 ]] && shift
+        ;;
+      -*) ;;
+      open | goto | navigate | batch | vitals | a11y | diff | chat | mcp) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# load_adding <words>: starts containers, agents or browsers.
 load_adding() {
   local base=${1##*/} t sub="" n=0
   shift
   case $base in
+    agent-browser) ab_launches "$@" && return 0 ;;
     docker | docker-compose)
       for t in "$@"; do
         [[ $t == -* ]] && continue
@@ -277,9 +302,13 @@ classify() {
     npm | pnpm | yarn | bun) pm_heavy "$@" && rest_check=1 ;;
     npx | bunx | pnpx)
       while [[ $# -gt 0 && $1 == -* ]]; do shift; done
+      if [[ ${1##*/} == agent-browser ]]; then
+        load_adding "$@" && load_seg=${load_seg:-$orig}
+        return 0
+      fi
       [[ $# -gt 0 ]] && tool_heavy "${1##*/}" "${@:2}" && rest_check=1
       ;;
-    docker | docker-compose | maestri)
+    docker | docker-compose | maestri | agent-browser)
       load_adding "$first" "$@" && load_seg=${load_seg:-$orig}
       return 0
       ;;
@@ -302,7 +331,7 @@ analyze() {
   return 0
 }
 
-relevant='(^|[^[:alnum:]_-])(heavy|next|vite|vitest|jest|webpack|webpack-dev-server|tsc|rspec|pytest|puma|nodemon|turbo|parcel|gatsby|gradle|gradlew|mvn|mvnw|xcodebuild|uvicorn|gunicorn|nx|foreman|overmind|nuxt|nuxi|astro|ng|expo|playwright|cypress|rails|rake|go|cargo|dotnet|swift|bazel|mix|bundle|python|python3|flask|chrome-headless-shell|npm|pnpm|yarn|bun|npx|bunx|pnpx|docker|docker-compose|maestri|mise|bash|sh|zsh|eval|dev)([^[:alnum:]_-]|$)'
+relevant='(^|[^[:alnum:]_-])(heavy|next|vite|vitest|jest|webpack|webpack-dev-server|tsc|rspec|pytest|puma|nodemon|turbo|parcel|gatsby|gradle|gradlew|mvn|mvnw|xcodebuild|uvicorn|gunicorn|nx|foreman|overmind|nuxt|nuxi|astro|ng|expo|playwright|cypress|rails|rake|go|cargo|dotnet|swift|bazel|mix|bundle|python|python3|flask|chrome-headless-shell|npm|pnpm|yarn|bun|npx|bunx|pnpx|docker|docker-compose|maestri|agent-browser|mise|bash|sh|zsh|eval|dev)([^[:alnum:]_-]|$)'
 if [[ $cmd =~ $relevant ]]; then
   analyze "$cmd" 0
   if [[ -n $heavy_seg ]]; then
