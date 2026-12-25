@@ -16,7 +16,7 @@ help:
 	@echo "  bin        Symlink bin/ scripts to ~/.local/bin"
 	@echo "  guard      Install and load the memory-guard launchd agent (run 'make bin' first; idempotent)"
 	@echo "  unguard    Unload and remove the memory-guard launchd agent"
-	@echo "  test       Run the tests (claude-guard, heavy, memory-guard, install)"
+	@echo "  test       Run the tests (agent-chrome, claude-guard, heavy, memory-guard, install)"
 	@echo "  check      Verify: stow dry-run + brew bundle check + shell startup time"
 	@echo "  lint       shellcheck + shfmt over every script"
 	@echo "  brew-drift Show packages installed but not in the Brewfile (dry run)"

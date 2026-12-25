@@ -106,7 +106,7 @@ Ground, and chores that come back become Maestri routines.
 ## Memory limit for agents
 
 Every Maestri floor used to start its own database, dev server, build and
-browser, and together they filled the Mac. Three pieces keep Maestri and
+browser, and together they filled the Mac. Four pieces keep Maestri and
 everything it runs (its terminals, dev servers, builds, tests, browsers,
 Docker) at or under 70% of RAM, enforced by the machine:
 
@@ -123,6 +123,12 @@ Docker) at or under 70% of RAM, enforced by the machine:
   `maestri recruit`, `maestri floor create|load`, `agent-browser open` (and
   `batch`, `a11y`, `vitals`, which launch a browser). `close`, `get`, `snapshot`
   and the rest always pass.
+- `bin/agent-chrome` is the Chrome `agent-browser` launches (`.zshenv` sets
+  `AGENT_BROWSER_EXECUTABLE_PATH`), so every browser is checked as it starts,
+  also from a loop or a script, which the hook cannot see. Each one allowed
+  counts as 1200 MB until the guard has sampled it a minute after its start, so
+  browsers started together cannot all pass on the same reading. It does not see
+  browsers started another way: `--executable-path`, Playwright, Lighthouse.
 - `bin/memory-guard` is a launchd agent (`make guard`) that measures footprints
   (compressed memory included) of Maestri's tree, Docker, Maestri's WebKit
   pages, what agents left orphaned in floors and the browsers QA drives (an

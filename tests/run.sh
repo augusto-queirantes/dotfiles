@@ -3,7 +3,7 @@
 set -u
 cd "$(dirname "$0")" || exit 1
 status=0
-for t in claude-guard.sh heavy.sh install.sh memory-guard.sh; do
+for t in agent-chrome.sh claude-guard.sh heavy.sh install.sh memory-guard.sh; do
   echo "=== $t"
   bash "$t" || status=1
 done

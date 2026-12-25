@@ -38,6 +38,10 @@ case $PWD in
     ;;
 esac
 
+# agent-browser starts Chrome through bin/agent-chrome, which refuses a browser
+# the memory limit has no room for.
+[[ -x $HOME/.local/bin/agent-chrome ]] && export AGENT_BROWSER_EXECUTABLE_PATH=$HOME/.local/bin/agent-chrome
+
 # Machine-local env — API keys, tokens. Untracked; never put secrets in this
 # repo (it is public).
 [[ -f "$HOME/.zshenv.local" ]] && source "$HOME/.zshenv.local"
