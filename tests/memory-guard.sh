@@ -126,12 +126,7 @@ export MG_NOTIFY_CMD=$T/bin/notify
 # sessions that this test must never see, let alone stop.
 export MG_AB_RE="^$T/node_modules/agent-browser/bin/agent-browser-[a-z0-9_-]+\$"
 # Read back from the guard itself, so an override it ignores is caught too, before any guard starts.
-# shellcheck source=/dev/null
-guard_ab_re=$(
-  export MG_SOURCE_ONLY=1
-  . "$guard"
-  echo "$MG_AB_RE"
-)
+guard_ab_re=$(MG_SOURCE_ONLY=1 bash -c '. "$1"; echo "$MG_AB_RE"' _ "$guard")
 case $guard_ab_re in
   "^$T/"*) ;;
   *)
@@ -302,13 +297,7 @@ start_owner_chrome() { # a second browser with the same name, under no daemon, i
   sleep 2
 }
 
-# shellcheck source=/dev/null
-default_re=$(
-  unset MG_AB_RE
-  export MG_SOURCE_ONLY=1
-  . "$guard"
-  echo "$MG_AB_RE"
-)
+default_re=$(env -u MG_AB_RE MG_SOURCE_ONLY=1 bash -c '. "$1"; echo "$MG_AB_RE"' _ "$guard")
 is_daemon() { printf '%s\n' "$1" | awk -v re="$default_re" '$0 ~ re { f = 1 } END { exit !f }'; }
 ok "the real pattern matches a daemon, the bare binary" is_daemon "/Users/x/.bun/install/global/node_modules/agent-browser/bin/agent-browser-darwin-arm64"
 ok "and one under a project" is_daemon "/p/node_modules/agent-browser/bin/agent-browser-linux-x64"
