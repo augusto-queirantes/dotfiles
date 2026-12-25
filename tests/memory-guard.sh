@@ -17,8 +17,8 @@ if ! ps -o pid= -p $$ >/dev/null 2>&1 || [ -z "$(ps -axo pid= 2>/dev/null | head
   exit 0
 fi
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX")
-T=$(cd "$T" && pwd -P) # lsof reports a process's cwd with symlinks resolved (/var is /private/var)
+T=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX") || exit 1 # every pattern below is confined to $T
+T=$(cd "$T" && pwd -P) || exit 1                             # lsof reports a process's cwd with symlinks resolved (/var is /private/var)
 mkdir -p "$T/pids" "$T/bin" "$T/state" "$T/slot" "$T/proj/.maestri/floors/f1" "$T/elsewhere"
 fail=0 total=0 guard_pid=""
 
@@ -119,9 +119,21 @@ export TMPDIR=${TMPDIR:-/tmp}
 export MG_STATE_DIR=$T/state MEMORY_GUARD_STATE=$T/state/gate HEAVY_DIR=$T/slot
 export MG_RAM_MB=1000 MG_LIMIT_PCT=${LIMIT_PCT:-25} MG_HEADROOM_MB=40
 export MG_SAMPLE_SECS=1 MG_FAST_SECS=1 MG_GRACE_SECS=1 MG_ORPHAN_GRACE_SECS=3 MG_PRECISE_PCT=0 MG_LEVEL_LOW=0
-export MG_ROOT_RE='^fake-maestri( |$)' MG_AGENT_RE='^fake-claude( |$)' MG_DOCKER_RE='/no-such-docker/' MG_XPC_RE='^$'
-export MG_TMP_RE='/no-such-tmp/' MG_FLOOR_RE="$T/proj/\\.maestri/floors/"
+export MG_ROOT_RE="^fake-maestri $T/bin/tree " MG_AGENT_RE="^fake-claude $T/bin/agent\$" MG_DOCKER_RE='/no-such-docker/' MG_XPC_RE='^$'
+export MG_TMP_RE="$T/no-such-tmp/" MG_FLOOR_RE="$T/proj/\\.maestri/floors/"
 export MG_NOTIFY_CMD=$T/bin/notify
+# Only a daemon under this test's own directory counts: the machine may run real agent-browser
+# sessions that this test must never see, let alone stop.
+export MG_AB_RE="^$T/node_modules/agent-browser/bin/agent-browser-[a-z0-9_-]+\$"
+# Read back from the guard itself, so an override it ignores is caught too, before any guard starts.
+guard_ab_re=$(MG_SOURCE_ONLY=1 bash -c '. "$1"; echo "$MG_AB_RE"' _ "$guard")
+case $guard_ab_re in
+  "^$T/"*) ;;
+  *)
+    echo "memory-guard: aborted, the guard would stop agent-browser daemons outside $T: $guard_ab_re" >&2
+    exit 1
+    ;;
+esac
 cat >"$T/bin/notify" <<EOF
 #!/bin/bash
 echo "\$1" >>"$T/notified"
@@ -248,6 +260,96 @@ guard_pid=""
 rm -rf "$T/state"/* "$T"/pids/* "$T/notified" "$T/slot"/*
 
 # =================================================================================================
+# The browsers QA drives: an agent-browser daemon is the bare binary under node_modules,
+# its Chrome and helpers are under it. The guards here run with the pattern confined to $T;
+# the real one is only matched against strings, below, never handed to a guard. The
+# stand-in daemon is bash reading its script from stdin, so its command line has no
+# arguments; a "client" is the same name with an argument and a "Google Chrome" that is
+# under no daemon is the owner's own window.
+ABD=$T/node_modules/agent-browser/bin/agent-browser-darwin-arm64
+mkdir -p "${ABD%/*}"
+cat >"$T/bin/daemon.sh" <<'EOF'
+echo $$ >"$PIDS/$NAME"
+A="$T/bin/alloc $PIDS"
+$A "$NAME-chrome" "Google Chrome" 80 "$T" </dev/null &
+$A "$NAME-helper" "Google Chrome Helper (Renderer)" 40 "$T" </dev/null &
+[ -n "${EXTRA:-}" ] && $A "$NAME-extra" "$EXTRA" 30 "$T" </dev/null &
+wait
+EOF
+start_daemon() { # start_daemon <name> [argv0 of one more child]
+  (
+    export NAME=$1 PIDS=$T/pids T EXTRA=${2:-}
+    exec -a "$ABD" /bin/bash <"$T/bin/daemon.sh" >/dev/null 2>&1 &
+  )
+  wait_for 10 has_pid "$1-chrome" && wait_for 10 has_pid "$1-helper"
+  [ -z "${2:-}" ] || wait_for 10 has_pid "$1-extra"
+}
+start_owner_chrome() { # a second browser with the same name, under no daemon, in a floor
+  (
+    cd "$T/proj/.maestri/floors/f1" || exit
+    "$T/bin/alloc" "$T/pids" ownerchrome "Google Chrome" 60 "$T" </dev/null >/dev/null 2>&1 &
+  )
+  (
+    exec -a "$ABD" /bin/sleep 900 >/dev/null 2>&1 &
+    echo $! >"$T/pids/client"
+  )
+  wait_for 10 has_pid ownerchrome
+  sleep 2
+}
+
+default_re=$(MG_AB_RE='' MG_SOURCE_ONLY=1 bash -c '. "$1"; echo "$MG_AB_RE"' _ "$guard")
+is_daemon() { printf '%s\n' "$1" | awk -v re="$default_re" '$0 ~ re { f = 1 } END { exit !f }'; }
+ok "the real pattern matches a daemon, the bare binary" is_daemon "/Users/x/.bun/install/global/node_modules/agent-browser/bin/agent-browser-darwin-arm64"
+ok "and one under a project" is_daemon "/p/node_modules/agent-browser/bin/agent-browser-linux-x64"
+not_daemon() { ! is_daemon "$1"; }
+ok "not the same binary with arguments, the client" not_daemon "/p/node_modules/agent-browser/bin/agent-browser-darwin-arm64 --session x open https://example.com"
+ok "not the owner's Chrome" not_daemon "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+echo "== browsers: the dry run counts a daemon's whole tree and offers it as one unit"
+start_daemon abd
+start_owner_chrome
+MG_LIMIT_PCT=10 "$guard" --dry-run >"$T/dry.out" 2>&1
+sed 's/^/  | /' "$T/dry.out" | head -12
+sed -n '1,/^kept, never stopped/p' "$T/dry.out" >"$T/dry.stop"
+ok "the daemon is over the limit with its tree" contains "$T/dry.out" 'over the limit: yes'
+ok "the dry run offers the daemon, with its processes" contains "$T/dry.stop" "pid $(cat "$T/pids/abd")  .* MB  browser  *agent-browser daemon and its browser (3 processes)"
+ok "and would stop it as a tree" contains "$T/dry.stop" "tree $(cat "$T/pids/abd") "
+for name in abd-chrome abd-helper ownerchrome client; do
+  ok "the dry run does not select $name by itself" absent "$T/dry.stop" "pid $(cat "$T/pids/$name") "
+  ok "the dry run stopped nothing ($name)" alive "$name"
+done
+"$guard" status >"$T/status.out" 2>&1
+ok "status counts the tree and not the owner's window" contains "$T/status.out" '(3 processes under agent-browser daemons)'
+ok "the daemon is alive after the dry run" alive abd
+
+echo "== browsers: over the limit the tree goes as one unit; a same-named browser under no daemon stays"
+MG_LIMIT_PCT=10 "$guard" run >"$T/guard.out" 2>&1 &
+guard_pid=$!
+ok "the daemon is stopped" wait_for 20 dead abd
+for name in abd-chrome abd-helper; do ok "$name went with it" wait_for 10 dead "$name"; done
+sleep 3
+ok "the owner's Chrome, same name, survives while over the limit" alive ownerchrome
+ok "the client, same binary with an argument, survives" alive client
+ok "the log says it stopped a tree" contains "$T/state/log" "stop tree $(cat "$T/pids/abd") (SIGTERM, 3 processes)"
+kill_mine
+guard_pid=""
+rm -rf "$T/state"/* "$T"/pids/* "$T/notified"
+
+echo "== browsers: a tree that holds something the guard never stops is kept whole"
+start_daemon abdp postgres
+start_owner_chrome
+MG_LIMIT_PCT=10 "$guard" --dry-run >"$T/dry.out" 2>&1
+ok "the dry run keeps it" contains "$T/dry.out" "agent-browser daemon: holds a process"
+MG_LIMIT_PCT=10 "$guard" run >"$T/guard.out" 2>&1 &
+guard_pid=$!
+sleep 6
+for name in abdp abdp-chrome abdp-helper abdp-extra ownerchrome client; do
+  ok "$name is untouched" alive "$name"
+done
+kill_mine
+guard_pid=""
+rm -rf "$T/state"/* "$T"/pids/* "$T/notified"
+
+# =================================================================================================
 echo "== identity: a pid whose start time is not the one selected is left alone"
 export MG_SOURCE_ONLY=1
 # shellcheck source=/dev/null
@@ -260,6 +362,22 @@ ok "a stale start time means no signal" alive identity
 ok "and the log says it skipped" contains "$T/state/log" "skip pid $(cat "$T/pids/identity")"
 printf 'pid %s %s agent vitest\n' "$(cat "$T/pids/identity")" "$(lst "$(cat "$T/pids/identity")")" | stop_items
 ok "the right start time is stopped" wait_for 6 dead identity
+
+start_daemon idn
+start_owner_chrome
+printf 'tree %s Mon_Jan_1_00:00:00_2001 browser x
+' "$(cat "$T/pids/idn")" | stop_items
+ok "a tree with a stale start time is left alone" alive idn-chrome
+ok "and the log says it skipped" contains "$T/state/log" "skip tree $(cat "$T/pids/idn")"
+printf 'tree %s %s browser x
+' "$(cat "$T/pids/ownerchrome")" "$(lst "$(cat "$T/pids/ownerchrome")")" | stop_items
+ok "a browser that is not a daemon is never stopped as a tree" alive ownerchrome
+printf 'tree %s %s browser x
+' "$(cat "$T/pids/idn")" "$(lst "$(cat "$T/pids/idn")")" | stop_items
+ok "the daemon with the right start time goes" wait_for 6 dead idn
+ok "with its browser" wait_for 6 dead idn-chrome
+ok "and its helper" wait_for 6 dead idn-helper
+ok "the owner's Chrome is still there" alive ownerchrome
 
 echo "memory-guard: $((total - fail))/$total passed"
 [ "$fail" -eq 0 ]

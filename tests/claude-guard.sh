@@ -121,6 +121,7 @@ state() { # state <total_mb> <epoch> [level_gate]
 }
 load=(
   'heavy bun run build' 'docker compose up -d db' 'docker-compose up' 'docker run --rm postgres:16' 'docker start db' 'docker container run alpine'
+  'agent-browser open https://example.com' 'agent-browser --session qa open https://example.com' 'agent-browser --session=qa --headed goto example.com' 'npx agent-browser open https://example.com' 'cd web && agent-browser --profile /tmp/p --session qa open localhost:3000' 'agent-browser batch "open" "snapshot"' 'agent-browser --json a11y https://example.com'
   'docker compose -f docker-compose.test.yml up --build' 'docker compose run --rm test' 'maestri recruit "x" --preset "Claude Code"' 'maestri floor create "t" --branch b' 'maestri floor load "t"'
 )
 export MEMORY_GUARD_STATE=$tmp/state
@@ -137,6 +138,7 @@ else
   echo "skipped: the system memory level gate (sysctl kern.memorystatus_level is unreadable here)"
 fi
 state 9500 "$now"
+for c in 'agent-browser close' 'agent-browser --session qa close --all' 'agent-browser snapshot -i' 'agent-browser --session qa get text body' 'agent-browser --session qa click @e1' 'agent-browser screenshot /tmp/a.png' 'agent-browser session list' 'agent-browser --help' 'agent-browser skills get core' 'git commit -m "agent-browser open is gated"' 'echo agent-browser open'; do expect pass "$c"; done
 for c in 'docker ps' 'maestri list' 'bun install' 'git status' 'docker compose down' 'maestri floor status "x"'; do expect pass "$c"; done
 expect refuse 'bun run build' 'heavy bun run build' # not through heavy: refused whatever the load
 
