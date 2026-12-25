@@ -129,9 +129,8 @@ Docker) at or under 70% of RAM, enforced by the machine:
   `agent-browser` daemon and everything under it, found by descent from the
   daemon, so your own Chrome windows are never counted), and above the limit
   stops the current `heavy` job, then other agent dev servers, builds, test
-  runners and headless browsers (a daemon and its browser as one unit). An
-  `agent-browser` daemon tree older than `MG_BROWSER_MAX_SECS` (60 minutes) is
-  stopped as forgotten, limit or not. It never touches claude sessions, Maestri, Docker,
+  runners and headless browsers (a daemon and its browser as one unit).
+  It never touches claude sessions, Maestri, Docker,
   databases, shells, editors, your own browser or anything it cannot attribute
   to an agent. `memory-guard status` shows totals, the slot and recent actions;
   `memory-guard --dry-run` shows what it would stop. The limits are named

@@ -17,8 +17,8 @@ if ! ps -o pid= -p $$ >/dev/null 2>&1 || [ -z "$(ps -axo pid= 2>/dev/null | head
   exit 0
 fi
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX")
-T=$(cd "$T" && pwd -P) # lsof reports a process's cwd with symlinks resolved (/var is /private/var)
+T=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX") || exit 1 # every pattern below is confined to $T
+T=$(cd "$T" && pwd -P) || exit 1                             # lsof reports a process's cwd with symlinks resolved (/var is /private/var)
 mkdir -p "$T/pids" "$T/bin" "$T/state" "$T/slot" "$T/proj/.maestri/floors/f1" "$T/elsewhere"
 fail=0 total=0 guard_pid=""
 
@@ -119,12 +119,26 @@ export TMPDIR=${TMPDIR:-/tmp}
 export MG_STATE_DIR=$T/state MEMORY_GUARD_STATE=$T/state/gate HEAVY_DIR=$T/slot
 export MG_RAM_MB=1000 MG_LIMIT_PCT=${LIMIT_PCT:-25} MG_HEADROOM_MB=40
 export MG_SAMPLE_SECS=1 MG_FAST_SECS=1 MG_GRACE_SECS=1 MG_ORPHAN_GRACE_SECS=3 MG_PRECISE_PCT=0 MG_LEVEL_LOW=0
-export MG_ROOT_RE='^fake-maestri( |$)' MG_AGENT_RE='^fake-claude( |$)' MG_DOCKER_RE='/no-such-docker/' MG_XPC_RE='^$'
-export MG_TMP_RE='/no-such-tmp/' MG_FLOOR_RE="$T/proj/\\.maestri/floors/"
+export MG_ROOT_RE="^fake-maestri $T/bin/tree " MG_AGENT_RE="^fake-claude $T/bin/agent\$" MG_DOCKER_RE='/no-such-docker/' MG_XPC_RE='^$'
+export MG_TMP_RE="$T/no-such-tmp/" MG_FLOOR_RE="$T/proj/\\.maestri/floors/"
 export MG_NOTIFY_CMD=$T/bin/notify
 # Only a daemon under this test's own directory counts: the machine may run real agent-browser
 # sessions that this test must never see, let alone stop.
 export MG_AB_RE="^$T/node_modules/agent-browser/bin/agent-browser-[a-z0-9_-]+\$"
+# Read back from the guard itself, so an override it ignores is caught too, before any guard starts.
+# shellcheck source=/dev/null
+guard_ab_re=$(
+  export MG_SOURCE_ONLY=1
+  . "$guard"
+  echo "$MG_AB_RE"
+)
+case $guard_ab_re in
+  "^$T/"*) ;;
+  *)
+    echo "memory-guard: aborted, the guard would stop agent-browser daemons outside $T: $guard_ab_re" >&2
+    exit 1
+    ;;
+esac
 cat >"$T/bin/notify" <<EOF
 #!/bin/bash
 echo "\$1" >>"$T/notified"
@@ -251,8 +265,9 @@ guard_pid=""
 rm -rf "$T/state"/* "$T"/pids/* "$T/notified" "$T/slot"/*
 
 # =================================================================================================
-# The browsers QA drives: an agent-browser daemon is the bare binary under node_modules
-# (the real pattern is used, not a test one), its Chrome and helpers are under it. The
+# The browsers QA drives: an agent-browser daemon is the bare binary under node_modules,
+# its Chrome and helpers are under it. The guards here run with the pattern confined to $T;
+# the real one is only matched against strings, below, never handed to a guard. The
 # stand-in daemon is bash reading its script from stdin, so its command line has no
 # arguments; a "client" is the same name with an argument and a "Google Chrome" that is
 # under no daemon is the owner's own window.
@@ -288,7 +303,12 @@ start_owner_chrome() { # a second browser with the same name, under no daemon, i
 }
 
 # shellcheck source=/dev/null
-default_re=$(unset MG_AB_RE; export MG_SOURCE_ONLY=1; . "$guard"; echo "$MG_AB_RE")
+default_re=$(
+  unset MG_AB_RE
+  export MG_SOURCE_ONLY=1
+  . "$guard"
+  echo "$MG_AB_RE"
+)
 is_daemon() { printf '%s\n' "$1" | awk -v re="$default_re" '$0 ~ re { f = 1 } END { exit !f }'; }
 ok "the real pattern matches a daemon, the bare binary" is_daemon "/Users/x/.bun/install/global/node_modules/agent-browser/bin/agent-browser-darwin-arm64"
 ok "and one under a project" is_daemon "/p/node_modules/agent-browser/bin/agent-browser-linux-x64"
@@ -339,28 +359,6 @@ done
 kill_mine
 guard_pid=""
 rm -rf "$T/state"/* "$T"/pids/* "$T/notified"
-
-echo "== browsers: a forgotten daemon tree goes under the limit, a young one stays"
-export MG_BROWSER_MAX_SECS=8
-start_daemon old
-start_owner_chrome
-sleep 7
-start_daemon young
-MG_LIMIT_PCT=90 "$guard" run >"$T/guard.out" 2>&1 &
-guard_pid=$!
-ok "the old tree is stopped" wait_for 20 dead old
-ok "with its browser" wait_for 10 dead old-chrome
-ok "the young tree is not" alive young
-ok "nor its browser" alive young-chrome
-ok "the log says it was forgotten" contains "$T/state/log" 'forgotten, running for'
-ok "the young one goes too once it is old enough" wait_for 20 dead young-chrome
-sleep 2
-ok "the owner's Chrome still survives" alive ownerchrome
-ok "and the client" alive client
-kill_mine
-guard_pid=""
-rm -rf "$T/state"/* "$T"/pids/* "$T/notified"
-unset MG_BROWSER_MAX_SECS
 
 # =================================================================================================
 echo "== identity: a pid whose start time is not the one selected is left alone"
