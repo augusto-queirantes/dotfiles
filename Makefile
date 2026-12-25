@@ -1,7 +1,7 @@
 DOTFILES := $(shell pwd)
 STOW_PACKAGES := zsh rex tmux nvim git mise claude
 
-.PHONY: help setup brew backup stow unstow restow macos post bin clean check lint brew-drift
+.PHONY: help setup brew backup stow unstow restow macos post bin guard unguard test clean check lint brew-drift
 
 help:
 	@echo "Targets:"
@@ -14,11 +14,14 @@ help:
 	@echo "  macos      Apply macOS defaults"
 	@echo "  post       Post-install steps (TPM, mise plugins)"
 	@echo "  bin        Symlink bin/ scripts to ~/.local/bin"
+	@echo "  guard      Install and load the memory-guard launchd agent (run 'make bin' first; idempotent)"
+	@echo "  unguard    Unload and remove the memory-guard launchd agent"
+	@echo "  test       Run the tests (claude-guard, heavy, memory-guard, install)"
 	@echo "  check      Verify: stow dry-run + brew bundle check + shell startup time"
 	@echo "  lint       shellcheck + shfmt over every script"
 	@echo "  brew-drift Show packages installed but not in the Brewfile (dry run)"
 
-setup: brew stow bin macos post
+setup: brew stow bin macos post guard
 	@echo ""
 	@echo "Done. Restart your terminal."
 
@@ -57,6 +60,15 @@ bin:
 		echo "linked $$name"; \
 	done
 
+guard: bin
+	@bash install/memory-guard.sh install
+
+unguard:
+	@bash install/memory-guard.sh uninstall
+
+test:
+	@bash tests/run.sh
+
 check:
 	@echo "── stow dry-run ──"
 	@for pkg in $(STOW_PACKAGES); do \
@@ -73,8 +85,8 @@ check:
 	fi
 
 lint:
-	@shellcheck install/*.sh bin/* stow/claude/.claude/statusline.sh
-	@shfmt -d -i 2 -ci install/*.sh bin/* stow/claude/.claude/statusline.sh
+	@shellcheck install/*.sh bin/* tests/*.sh stow/claude/.claude/statusline.sh
+	@shfmt -d -i 2 -ci install/*.sh bin/* tests/*.sh stow/claude/.claude/statusline.sh
 	@echo "lint ok"
 
 brew-drift:

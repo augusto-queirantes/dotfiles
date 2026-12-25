@@ -34,6 +34,9 @@ Reopen the terminal afterwards. Inside `tmux`, press `prefix + I` (Ctrl-a, then 
 | `restow`     | Re-link after adding/renaming files. |
 | `unstow`     | Remove all symlinks. |
 | `bin`        | Symlink `bin/*` into `~/.local/bin`. |
+| `guard`      | Install and load the memory-guard launchd agent (idempotent). |
+| `unguard`    | Unload and remove it. |
+| `test`       | Run the tests for `heavy`, `claude-guard`, `memory-guard` and its installer. |
 | `macos`      | Apply macOS defaults. |
 | `post`       | Re-run post-install steps. |
 | `check`      | Stow dry-run + `brew bundle check` + shell-startup benchmark. |
@@ -64,7 +67,9 @@ dotfiles/
 ├── install/
 │   ├── bootstrap.sh      # xcode + brew + brew bundle
 │   ├── macos.sh          # macOS defaults
+│   ├── memory-guard.sh   # install/uninstall the memory-guard launchd agent
 │   └── post.sh           # TPM, mise, Docker memory cap, atuin import, gh scope, git maintenance, shell
+├── tests/                # claude-guard table, heavy, memory-guard, installer (make test)
 ├── docs/                 # per-tool cheatsheets (tmux, nvim, …)
 ├── stow/                 # each subdir is a stow package
 │   ├── zsh/.zshrc + .zshenv + .zprofile
@@ -76,7 +81,9 @@ dotfiles/
 │   └── claude/.claude/    # Claude Code: settings, CLAUDE.md, output style
 ├── maestri/roles/        # Maestri role prompts: project-cto, tech-support, cmo
 └── bin/                  # personal scripts → ~/.local/bin
-    ├── claude-guard      # Claude Code PreToolUse hook: no force pushes; only the CTO merges
+    ├── claude-guard      # Claude Code PreToolUse hook: no force pushes; only the CTO merges; heavy work through `heavy`
+    ├── heavy             # the one machine-wide slot for heavy work
+    ├── memory-guard      # launchd agent: keeps Maestri and what it runs under 70% of RAM
     ├── git-protect-main  # global pre-push hook: no pushes to main/master
     ├── maestri-presets   # Maestri presets and roles; run from a Maestro terminal
     └── tmux-sessionizer
@@ -95,6 +102,34 @@ A workspace is a Project CTO on Ground plus any other role it needs (Tech
 Support, CMO). The CTO picks the agents and skills itself: code changes get a
 floor with a plain Claude, other work gets subagents or a Claude beside it on
 Ground, and chores that come back become Maestri routines.
+
+## Memory limit for agents
+
+Every Maestri floor used to start its own database, dev server, build and
+browser, and together they filled the Mac. Three pieces keep Maestri and
+everything it runs (its terminals, dev servers, builds, tests, browsers,
+Docker) at or under 70% of RAM, enforced by the machine:
+
+- `bin/heavy <command>` is the one slot for heavy work across every workspace:
+  a kernel lock (`lockf`) in `/private/tmp/claude`, which a sandboxed command
+  and an unsandboxed one both reach. It waits a bounded time, names the holder
+  when it gives up, runs the command in its own process group, passes output,
+  exit code and Ctrl-C through, takes the whole group down with it, and ends
+  the job after a lease (20 minutes). To check an app: `heavy bun run dev &`,
+  test with a browser, stop it. `heavy --status` names the holder.
+- `bin/claude-guard` (the PreToolUse hook every session already runs) refuses
+  heavy commands not run through `heavy`, and, near the limit, anything that
+  adds load: heavy jobs, `docker compose up`, `docker run`, `docker start`,
+  `maestri recruit`, `maestri floor create|load`.
+- `bin/memory-guard` is a launchd agent (`make guard`) that measures footprints
+  (compressed memory included) of Maestri's tree, Docker, Maestri's WebKit
+  pages and what agents left orphaned in floors, and above the limit stops the
+  current `heavy` job, then other agent dev servers, builds, test runners and
+  headless browsers. It never touches claude sessions, Maestri, Docker,
+  databases, shells, editors, your own browser or anything it cannot attribute
+  to an agent. `memory-guard status` shows totals, the slot and recent actions;
+  `memory-guard --dry-run` shows what it would stop. The limits are named
+  constants at the top of the file.
 
 ## Stack
 

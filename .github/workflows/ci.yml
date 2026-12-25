@@ -18,9 +18,18 @@ jobs:
       - name: install shellcheck + shfmt
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck shfmt
       - name: shellcheck
-        run: shellcheck install/*.sh bin/* stow/claude/.claude/statusline.sh
+        run: shellcheck install/*.sh bin/* tests/*.sh stow/claude/.claude/statusline.sh
       - name: shfmt
-        run: shfmt -d -i 2 -ci install/*.sh bin/* stow/claude/.claude/statusline.sh
+        run: shfmt -d -i 2 -ci install/*.sh bin/* tests/*.sh stow/claude/.claude/statusline.sh
+
+  # heavy, claude-guard and memory-guard: the hook's command table, the one
+  # heavy slot, and the guard stopping throwaway processes it was given.
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: tests
+        run: make test
 
   stow-smoke:
     runs-on: macos-latest

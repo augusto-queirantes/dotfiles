@@ -4,14 +4,22 @@
 # gh -R <repo> pr merge, gh api .../merge):
 # - a force push, in every session;
 # - merging a pull request, except in the CTO session, whose /cto:merge checks
-#   the repository's own rules first, and never with --admin.
+#   the repository's own rules first, and never with --admin;
+# - heavy work (dev servers, builds, test runs, headless browsers) that is not
+#   run through `heavy`, the one machine-wide slot (bin/heavy);
+# - anything that adds load (a heavy job, docker run/up/start, maestri recruit,
+#   maestri floor create|load) while memory-guard says Maestri and what it runs
+#   are near the memory limit (`heavy --check` reads its state file).
 # The session's agent comes from Claude Code's hook input, not from the
 # command, so a session cannot claim to be the CTO. Exit 2 refuses the call.
+# Commands that mention no heavy tool skip the analysis, so most calls cost
+# two jq runs and no memory measurement.
 set -euo pipefail
 
 input=$(cat)
 agent=$(jq -r '.agent_type // ""' <<<"$input")
 cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
+heavy_bin=${CLAUDE_GUARD_HEAVY:-${BASH_SOURCE[0]%/*}/heavy}
 
 refuse() {
   echo "claude-guard: $1" >&2
@@ -30,6 +38,282 @@ if grep -Eq "$merge" <<<"$cmd"; then
   [[ "$agent" == "cto:cto" ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
   if grep -Eq -- '[[:space:]]--admin([[:space:]]|$)' <<<"$cmd"; then
     refuse "--admin merges past the repository's rules; refused."
+  fi
+fi
+
+# --- heavy work and added load -------------------------------------------------
+
+# Splits a command line into simple commands: one "S<TAB>masked<TAB>original"
+# line per command, and one "Q<TAB>text" per quoted string that follows -c or
+# eval, so the caller can look inside it. Quoted text, comments and heredoc
+# bodies never become commands, so `git commit -m "fix build"` is not a build.
+IFS= read -r -d '' split_awk <<'AWK' || true
+BEGIN { RS = "\001" }
+function flush() {
+  if (m ~ /[^ ]/) {
+    gsub(/[\t\n]/, " ", o)
+    printf "S\t%s\t%s\n", m, o
+  }
+  m = ""; o = ""
+}
+{
+  s = $0; n = length(s); st = 0; m = ""; o = ""; hdw = ""
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (st) {
+      o = o c
+      if (c == "\\" && st == 2 && i < n) { i++; c2 = substr(s, i, 1); o = o c2; q = q c2; continue }
+      if ((st == 1 && c == "'") || (st == 2 && c == "\"")) {
+        st = 0
+        if (inner) { gsub(/\t/, " ", q); gsub(/\n/, ";", q); printf "Q\t%s\n", q }
+        continue
+      }
+      q = q c
+      continue
+    }
+    if (c == "'" || c == "\"") {
+      inner = (m ~ /(^|[ ])(-[a-zA-Z]*c|eval)[ ]*$/)
+      st = (c == "'") ? 1 : 2; q = ""; m = m "x"; o = o c
+      continue
+    }
+    if (c == "\\") { m = m "x"; o = o c substr(s, i + 1, 1); i++; continue }
+    if (c == "#" && (m == "" || substr(m, length(m), 1) == " ")) {
+      while (i < n && substr(s, i + 1, 1) != "\n") i++
+      continue
+    }
+    if (c == "\n") {
+      flush()
+      if (hdw != "") {
+        pos = i + 1
+        while (pos <= n) {
+          nl = index(substr(s, pos), "\n")
+          if (nl) { line = substr(s, pos, nl - 1); nxt = pos + nl } else { line = substr(s, pos); nxt = n + 1 }
+          t = line
+          if (hddash) sub(/^\t+/, "", t)
+          pos = nxt
+          if (t == hdw) break
+        }
+        i = pos - 1; hdw = ""
+      }
+      continue
+    }
+    if (c == ";" || c == "|" || c == "(" || c == ")" || c == "`") { flush(); continue }
+    if (c == "&") {
+      p = substr(s, i - 1, 1); nx = substr(s, i + 1, 1)
+      if (p == ">" || p == "<" || nx == ">") { m = m c; o = o c; continue }
+      flush(); continue
+    }
+    if (c == "<" && substr(s, i + 1, 1) == "<" && substr(s, i + 2, 1) != "<") {
+      j = i + 2; hddash = 0
+      if (substr(s, j, 1) == "-") { hddash = 1; j++ }
+      while (substr(s, j, 1) == " ") j++
+      qc = substr(s, j, 1)
+      if (qc == "'" || qc == "\"") j++; else qc = ""
+      w = ""
+      while (j <= n && substr(s, j, 1) !~ /[ \n;&|()<>'"]/) { w = w substr(s, j, 1); j++ }
+      if (w != "") hdw = w
+      if (qc != "" && substr(s, j, 1) == qc) j++
+      m = m "x"; o = o substr(s, i, j - i); i = j - 1
+      continue
+    }
+    if (c == " " || c == "\t") { m = m " "; o = o c; continue }
+    m = m c; o = o c
+  }
+  flush()
+}
+AWK
+
+# A package.json script name that starts a server, a build or a test run.
+is_script() {
+  [[ $1 =~ ^(dev|build|start|test|typecheck|type-check|check-types|e2e|serve|preview|storybook|watch)(:[A-Za-z0-9:_.-]+)?$ ]]
+}
+
+is_tool() {
+  case $1 in
+    vitest | jest | webpack | webpack-dev-server | tsc | rspec | pytest | puma | nodemon | turbo | parcel | gatsby | gradle | gradlew | mvn | mvnw | xcodebuild | uvicorn | gunicorn | nx | foreman | overmind | next | vite | nuxt | nuxi | astro | ng | expo | playwright | cypress | rails | rake | go | cargo | dotnet | swift | bazel | mix | bundle | python | python3 | flask | chrome-headless-shell) return 0 ;;
+  esac
+  return 1
+}
+
+# tool_heavy <tool> [args...]: does this tool start a server, a build, a test
+# run or a headless browser? Installs, versions and help are not heavy.
+tool_heavy() {
+  local t=$1 a
+  shift
+  a=${1:-}
+  case $a in --version | -v | -V | --help | -h | --init) return 1 ;; esac
+  case $t in
+    vitest | jest | webpack | webpack-dev-server | tsc | rspec | pytest | puma | nodemon | turbo | parcel | gatsby | gradle | gradlew | mvn | mvnw | xcodebuild | uvicorn | gunicorn | nx | chrome-headless-shell) return 0 ;;
+    next) case $a in "" | dev | build | start | export) return 0 ;; esac ;;
+    vite) case $a in "" | -* | dev | build | preview | serve | optimize) return 0 ;; esac ;;
+    nuxt | nuxi) case $a in dev | build | generate | preview) return 0 ;; esac ;;
+    astro) case $a in dev | build | preview | check) return 0 ;; esac ;;
+    ng) case $a in serve | s | build | b | test | t | e2e) return 0 ;; esac ;;
+    expo) case $a in start | export) return 0 ;; esac ;;
+    playwright) case $a in test | codegen | open) return 0 ;; esac ;;
+    cypress) case $a in run | open) return 0 ;; esac ;;
+    rails) case $a in server | s | test | t) return 0 ;; esac ;;
+    rake) case $a in test | spec | spec:*) return 0 ;; esac ;;
+    go) case $a in build | test | run | vet) return 0 ;; esac ;;
+    cargo) case $a in build | b | test | t | run | r | check | c | clippy | bench) return 0 ;; esac ;;
+    dotnet) case $a in build | test | run | watch) return 0 ;; esac ;;
+    swift | bazel) case $a in build | test | run) return 0 ;; esac ;;
+    mix) case $a in test | phx.server) return 0 ;; esac ;;
+    foreman | overmind) case $a in start | s) return 0 ;; esac ;;
+    flask) [[ $a == run ]] && return 0 ;;
+    python | python3) [[ " $* " == *" -m pytest "* || " $* " == *" runserver "* || " $* " == *" -m uvicorn "* ]] && return 0 ;;
+    bundle) [[ $a == exec ]] && {
+      shift
+      [[ $# -gt 0 ]] && tool_heavy "${1##*/}" "${@:2}" && return 0
+    } ;;
+  esac
+  return 1
+}
+
+# pm_heavy <args after npm|pnpm|yarn|bun|npx|bunx>: a script that starts a
+# server, build or test run, or a heavy tool run through the package manager.
+# An install-like subcommand ends the scan: `npm install vitest` is an install.
+pm_heavy() {
+  local t prev="" n=0
+  while [[ $# -gt 0 ]]; do
+    t=$1
+    shift
+    n=$((n + 1))
+    [[ $n -gt 8 ]] && return 1
+    case $t in
+      --)
+        case $prev in exec | x | dlx) prev=$t continue ;; esac
+        return 1
+        ;;
+      -*)
+        prev=$t
+        continue
+        ;;
+      install | i | add | ci | remove | rm | uninstall | un | update | up | upgrade | link | unlink | pack | publish | init | create | cache | config | outdated | audit | view | info | ls | list | why | prune | dedupe | store | login | logout | whoami | version | help) return 1 ;;
+    esac
+    is_script "$t" && return 0
+    if is_tool "${t##*/}"; then
+      tool_heavy "${t##*/}" "$@" && return 0
+      return 1
+    fi
+    prev=$t
+  done
+  return 1
+}
+
+# load_adding <words>: starts containers or agents.
+load_adding() {
+  local base=${1##*/} t sub="" n=0
+  shift
+  case $base in
+    docker | docker-compose)
+      for t in "$@"; do
+        [[ $t == -* ]] && continue
+        n=$((n + 1))
+        [[ $n -gt 6 ]] && return 1
+        if [[ -z $sub && $base == docker ]]; then
+          sub=$t
+          case $t in run | start | restart) return 0 ;; esac
+          continue
+        fi
+        case $sub in
+          "" | compose) case $t in up | run | start | restart) return 0 ;; esac ;;
+          container) case $t in run | start | restart) return 0 ;; esac ;;
+        esac
+      done
+      ;;
+    maestri)
+      case ${1:-} in
+        recruit) return 0 ;;
+        floor) case ${2:-} in create | load) return 0 ;; esac ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+heavy_seg="" load_seg="" wrapped=""
+
+# classify <masked words> <original text>: sets heavy_seg, load_seg or wrapped.
+classify() {
+  local orig=$2 first rest_check=""
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  set +f
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      [A-Za-z_]*=*) shift ;;
+      time | nohup | exec | command | builtin | env | nice | stdbuf | caffeinate | sudo | then | do | else | elif | if | while | until | '!' | '{' | xargs)
+        shift
+        while [[ $# -gt 0 && $1 == -* ]]; do shift; done
+        ;;
+      timeout | gtimeout)
+        shift
+        [[ $# -gt 0 ]] && shift
+        ;;
+      mise)
+        if [[ ${2:-} == exec || ${2:-} == x ]]; then
+          shift
+          while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+          [[ $# -gt 0 ]] && shift
+        else
+          return 0
+        fi
+        ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || return 0
+  first=${1##*/}
+  [[ $1 == bin/dev || $1 == ./bin/dev || $1 == */bin/dev ]] && first=bin-dev
+  shift
+  case $first in
+    heavy)
+      wrapped=${wrapped:-$orig}
+      return 0
+      ;;
+    bin-dev) rest_check=1 ;;
+    npm | pnpm | yarn | bun) pm_heavy "$@" && rest_check=1 ;;
+    npx | bunx | pnpx)
+      while [[ $# -gt 0 && $1 == -* ]]; do shift; done
+      [[ $# -gt 0 ]] && tool_heavy "${1##*/}" "${@:2}" && rest_check=1
+      ;;
+    docker | docker-compose | maestri)
+      load_adding "$first" "$@" && load_seg=${load_seg:-$orig}
+      return 0
+      ;;
+    *) tool_heavy "$first" "$@" && rest_check=1 ;;
+  esac
+  [[ -n $rest_check ]] && heavy_seg=${heavy_seg:-$orig}
+  return 0
+}
+
+# analyze <command line> <depth>: runs classify on every simple command, and
+# looks inside bash -c '...' and eval '...' to three levels.
+analyze() {
+  local kind m o
+  while IFS=$'\t' read -r kind m o; do
+    case $kind in
+      Q) [[ $2 -lt 3 ]] && analyze "$m" $(($2 + 1)) ;;
+      S) classify "$m" "$o" ;;
+    esac
+  done < <(printf '%s\n' "$1" | LC_ALL=C awk "$split_awk")
+  return 0
+}
+
+relevant='(^|[^[:alnum:]_-])(heavy|next|vite|vitest|jest|webpack|webpack-dev-server|tsc|rspec|pytest|puma|nodemon|turbo|parcel|gatsby|gradle|gradlew|mvn|mvnw|xcodebuild|uvicorn|gunicorn|nx|foreman|overmind|nuxt|nuxi|astro|ng|expo|playwright|cypress|rails|rake|go|cargo|dotnet|swift|bazel|mix|bundle|python|python3|flask|chrome-headless-shell|npm|pnpm|yarn|bun|npx|bunx|pnpx|docker|docker-compose|maestri|mise|bash|sh|zsh|eval|dev)([^[:alnum:]_-]|$)'
+if [[ $cmd =~ $relevant ]]; then
+  analyze "$cmd" 0
+  if [[ -n $heavy_seg ]]; then
+    suggest=${heavy_seg#"${heavy_seg%%[![:space:]]*}"}
+    [[ $suggest == [A-Za-z_]*=* ]] && suggest="env $suggest"
+    refuse "\`${heavy_seg:0:100}\` is heavy work, and every floor shares this Mac's memory. Run it through the one machine-wide slot instead: heavy $suggest (to test a running app: start the server with \`heavy <server command> &\`, test it, stop it; see \`heavy --help\`)."
+  fi
+  if [[ -n $load_seg || -n $wrapped ]] && [[ -x $heavy_bin ]]; then
+    if ! gate=$("$heavy_bin" --check 2>&1); then
+      refuse "${gate#heavy: }"
+    fi
   fi
 fi
 
