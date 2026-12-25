@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The Chrome that agent-browser starts (AGENT_BROWSER_EXECUTABLE_PATH, set in
+# .zshenv). Every browser passes here at the moment it launches, whether one
+# command, a loop, a script or several sessions started it, which the PreToolUse
+# hook cannot see. It asks `heavy --reserve-browser` for room, then becomes
+# Chrome, same pid. A refusal goes to stderr, which agent-browser repeats to whoever ran it.
+set -u
+
+chrome=${AGENT_CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
+
+if [ "${1:-}" != --version ]; then
+  "${BASH_SOURCE[0]%/*}/heavy" --reserve-browser $$ || exit 3
+fi
+exec "$chrome" "$@"

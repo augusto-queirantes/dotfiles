@@ -6,6 +6,7 @@
 #   heavy 'cd web && bun dev'    one quoted string runs through bash -c
 #   heavy --status               who holds the slot
 #   heavy --check                would a job start now? (exit 3 = memory too high)
+#   heavy --reserve-browser PID  may PID become a browser now? If so, count it
 #
 # The slot is a kernel lock (lockf(1)) on a file in /private/tmp/claude, the
 # one place a sandboxed Bash command and an unsandboxed process both reach, so
@@ -17,9 +18,16 @@
 # whole wait; 3 refused by the memory gate; 124 lease ended; 127 no such command.
 #
 # A `heavy` inside a heavy job runs its command directly: the slot is held.
-# Only lockf, perl (setpgrp) and sysctl are used, and no ps, so it works in
+# Only lockf, perl (setpgrp, kill) and sysctl are used, and no ps, so it works in
 # Claude Code's sandbox. memory-guard reads the holder record and enforces the
 # memory limit; this script only reads the guard's state file for the gate.
+#
+# A browser takes seconds to fill its memory, so browsers started together would
+# all pass a gate that reads the last sample. bin/agent-chrome therefore asks
+# --reserve-browser before each one: under a lock of its own, it counts
+# BROWSER_MB for every browser the guard's samples do not show in full yet. A
+# job's start counts them too; --check, the hook's early answer, does not, so a
+# browser that is open is not counted twice when it moves to another page.
 set -u
 
 DIR=${HEAVY_DIR:-/private/tmp/claude/heavy}
@@ -31,6 +39,9 @@ LEASE=${HEAVY_LEASE:-1200} # seconds a job may hold the slot (20 min)
 GRACE=${HEAVY_GRACE:-5}    # seconds between SIGTERM and SIGKILL
 STATE_MAX_AGE=60           # a guard state older than this is not trusted
 POLL=1                     # reaper period
+BROWSER_MB=1200            # what one QA browser grows to (the largest measured: 1202)
+BROWSER_SETTLE=60          # seconds after its start until a sample shows all of it
+BROWSERS=$DIR/browsers     # the browsers allowed lately, one "<start> <pid>" per line
 
 die() {
   echo "heavy: $1" >&2
@@ -48,11 +59,24 @@ describe_holder() {
 
 slot_busy() { ! lockf -k -t 0 "$LOCK" true 2>/dev/null; }
 
+make_dir() {
+  [ -d "$DIR" ] || { mkdir -p "$DIR" && chmod 700 "$DIR"; } || die "cannot create $DIR"
+  [ -O "$DIR" ] || die "$DIR is not yours; refusing to use it"
+}
+
+# recent_browsers <epoch of the guard's sample>: those it may not show in full.
+# One that has ended is dropped; one the sandbox may not look at (EPERM) counts.
+recent_browsers() {
+  [ -r "$BROWSERS" ] || return 0
+  perl -MErrno -ane 'BEGIN { $since = shift } print if $F[0] > $since && (kill(0, $F[1]) || !$!{ESRCH})' "$(($1 - BROWSER_SETTLE))" "$BROWSERS"
+}
+
 # Over the start gate? Reads the state memory-guard writes every sample.
+# check_gate [count]: with "count", browsers still starting count as BROWSER_MB each.
 check_gate() {
   [ -n "${HEAVY_NO_GATE:-}" ] && return 0
   [ -r "$GUARD_STATE" ] || return 0
-  local k v epoch=0 total=0 gate=0 limit=0 lgate=0 level now
+  local k v epoch=0 total=0 gate=0 limit=0 lgate=0 level now starting=0
   while IFS='=' read -r k v; do
     case $k in
       epoch) epoch=$v ;;
@@ -63,14 +87,24 @@ check_gate() {
     esac
   done <"$GUARD_STATE"
   now=$(date +%s)
+  [ "${1:-}" = count ] && starting=$(($(recent_browsers "$epoch" | wc -l) * BROWSER_MB))
   level=$(sysctl -n kern.memorystatus_level 2>/dev/null)
   case $level in '' | *[!0-9]*) level=100 ;; esac # unreadable (some sandboxes): unknown
-  if [ $((now - epoch)) -le "$STATE_MAX_AGE" ] && [ "$total" -ge "$gate" ] && [ "$gate" -gt 0 ]; then
-    die "not started: Maestri and everything it runs use ${total} MB of the ${limit} MB limit, and a job needs headroom (start gate ${gate} MB), so it would be stopped. Stop the servers and browsers you no longer need, dismiss finished agents, wait, then run it again." 3
+  if [ $((now - epoch)) -le "$STATE_MAX_AGE" ] && [ $((total + starting)) -ge "$gate" ] && [ "$gate" -gt 0 ]; then
+    die "not started: Maestri and everything it runs use ${total} MB of the ${limit} MB limit$([ "$starting" -gt 0 ] && echo " (and browsers just started will take up to ${starting} MB more)"), and a job needs headroom (start gate ${gate} MB), so it would be stopped. Stop the servers and browsers you no longer need, dismiss finished agents, wait, then run it again." 3
   fi
   if [ "$level" -lt "$lgate" ]; then
     die "not started: the Mac has ${level}% memory available (gate ${lgate}%). Stop what you no longer need, wait, then run it again." 3
   fi
+}
+
+# Run by lockf, so of several browsers starting at once each counts those before it.
+reserve_browser() { # reserve_browser <pid>
+  local now
+  now=$(date +%s)
+  check_gate count
+  # Any start in the last STATE_MAX_AGE + BROWSER_SETTLE can still matter to a trusted state.
+  { recent_browsers $((now - STATE_MAX_AGE)) && echo "$now $1"; } >"$BROWSERS.$$" && mv -f "$BROWSERS.$$" "$BROWSERS"
 }
 
 # Stop a process group: signal $1, wait up to GRACE for it to empty, SIGKILL.
@@ -111,7 +145,7 @@ reap() {
 # which is the heavy the caller started (it exec'd into lockf).
 hold() {
   local lockf_pid=$PPID start token pgid reaper rc sig
-  check_gate
+  check_gate count
   start=$(date +%s)
   token=$$.$start
   {
@@ -165,6 +199,15 @@ case ${1:-} in
     check_gate
     exit 0
     ;;
+  --reserve-browser)
+    case ${2:-} in '' | *[!0-9]*) die "usage: heavy --reserve-browser PID" 2 ;; esac
+    make_dir
+    exec lockf -k -t 10 "$DIR/browsers.lock" "$0" --reserve-locked "$2"
+    ;;
+  --reserve-locked)
+    reserve_browser "$2"
+    exit
+    ;;
   --status)
     if [ -r "$RECORD" ] && slot_busy; then
       echo "held by $(describe_holder)"
@@ -189,10 +232,9 @@ if [ $# -eq 1 ] && [[ $1 == *[[:space:]]* ]]; then
   set -- bash -c "$1"
 fi
 
-[ -d "$DIR" ] || { mkdir -p "$DIR" && chmod 700 "$DIR"; } || die "cannot create $DIR"
-[ -O "$DIR" ] || die "$DIR is not yours; refusing to use it"
+make_dir
 
-check_gate
+check_gate count
 # Wait for the slot in a plain loop, so a signal to this process works; the
 # blocking lock itself is taken by the exec below, which this process becomes.
 deadline=$((SECONDS + WAIT))
