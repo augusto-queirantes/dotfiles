@@ -116,11 +116,26 @@ for agent in cto:cto general-purpose CTO cto2 'cto a1'; do
     fail=$((fail + 1))
   }
 done
-total=$((total + 1))
-out=$(hook 'gh pr merge 5 --admin' cto)
-rc=$?
-[ "$rc" -eq 2 ] || {
-  echo "FAIL: --admin must be refused for the CTO: $out"
+for c in 'gh pr merge 5 --admin' 'gh pr merge 5 --admin=true' 'gh pr merge 5 "--admin"' 'gh pr merge --admin; ls'; do
+  total=$((total + 1))
+  out=$(hook "$c" cto)
+  rc=$?
+  [[ $rc -eq 2 && $out == *'--admin merges past'* ]] || {
+    echo "FAIL: must be refused for the CTO: $c: rc=$rc $out"
+    fail=$((fail + 1))
+  }
+done
+# A project's own cto agent replaces the user-level one; the user's own folder is no project.
+mkdir -p "$tmp/proj/.claude/agents" "$tmp/proj/web"
+printf -- '---\nname: "cto"\n---\n' >"$tmp/proj/.claude/agents/boss.md"
+total=$((total + 2))
+out=$(CLAUDE_PROJECT_DIR=$tmp/proj/web hook 'gh pr merge 5' cto)
+[[ $? -eq 2 && $out == *'defines its own cto agent'* ]] || {
+  echo "FAIL: a project with its own cto agent must not merge: $out"
+  fail=$((fail + 1))
+}
+out=$(CLAUDE_CONFIG_DIR=$tmp/proj/.claude CLAUDE_PROJECT_DIR=$tmp/proj/web hook 'gh pr merge 5' cto) || {
+  echo "FAIL: the user-level cto agent must merge: $out"
   fail=$((fail + 1))
 }
 
