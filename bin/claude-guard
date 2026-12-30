@@ -3,7 +3,7 @@
 # refuses what a deny rule cannot tell apart, in any form (git -C <dir> push,
 # gh -R <repo> pr merge, gh api .../merge):
 # - a force push, in every session;
-# - merging a pull request, except in the CTO session, whose /cto:merge checks
+# - merging a pull request, except in the CTO session, whose /build:merge checks
 #   the repository's own rules first, and never with --admin;
 # - heavy work (dev servers, builds, test runs, headless browsers) that is not
 #   run through `heavy`, the one machine-wide slot (bin/heavy);
@@ -35,7 +35,7 @@ if grep -Eq "$git_push" <<<"$cmd" && grep -Eq -- "$force" <<<"$cmd"; then
 fi
 
 if grep -Eq "$merge" <<<"$cmd"; then
-  [[ "$agent" == "cto:cto" ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
+  [[ "$agent" == "cto" ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
   if grep -Eq -- '[[:space:]]--admin([[:space:]]|$)' <<<"$cmd"; then
     refuse "--admin merges past the repository's rules; refused."
   fi

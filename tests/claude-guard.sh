@@ -100,14 +100,23 @@ expect refuse 'gh pr merge 5' 'only the CTO session merges'
 expect refuse 'gh api repos/o/r/pulls/5/merge -X PUT' 'only the CTO session merges'
 expect pass 'git push -u origin feat/x'
 total=$((total + 1))
-out=$(hook 'gh pr merge 5' cto:cto)
+out=$(hook 'gh pr merge 5' cto)
 rc=$?
 [ "$rc" -eq 0 ] || {
   echo "FAIL: the CTO session must merge: $out"
   fail=$((fail + 1))
 }
+for agent in cto:cto general-purpose CTO cto2; do
+  total=$((total + 1))
+  out=$(hook 'gh pr merge 5' "$agent")
+  rc=$?
+  [[ $rc -eq 2 && $out == *'only the CTO session merges'* ]] || {
+    echo "FAIL: a $agent session must not merge: rc=$rc $out"
+    fail=$((fail + 1))
+  }
+done
 total=$((total + 1))
-out=$(hook 'gh pr merge 5 --admin' cto:cto)
+out=$(hook 'gh pr merge 5 --admin' cto)
 rc=$?
 [ "$rc" -eq 2 ] || {
   echo "FAIL: --admin must be refused for the CTO: $out"
