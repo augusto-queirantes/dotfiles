@@ -10,8 +10,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fail=0 total=0
 
-hook() { # hook <command> [agent]: prints stderr, returns the hook's exit code
-  jq -n --arg c "$1" --arg a "${2:-}" '{tool_input: {command: $c}, agent_type: $a}' | { "$guard" >/dev/null; } 2>&1
+hook() { # hook <command> [agent] [agent id, for a subagent]: prints stderr, returns the hook's exit code
+  jq -n --arg c "$1" --arg a "${2:-}" --arg id "${3:-}" '{tool_input: {command: $c}, agent_type: $a} + if $id == "" then {} else {agent_id: $id} end' | { "$guard" >/dev/null; } 2>&1
 }
 
 expect() { # expect <refuse|pass> <command> [expected stderr fragment]
@@ -106,12 +106,13 @@ rc=$?
   echo "FAIL: the CTO session must merge: $out"
   fail=$((fail + 1))
 }
-for agent in cto:cto general-purpose CTO cto2; do
+for agent in cto:cto general-purpose CTO cto2 'cto a1'; do
+  read -r name id <<<"$agent"
   total=$((total + 1))
-  out=$(hook 'gh pr merge 5' "$agent")
+  out=$(hook 'gh pr merge 5' "$name" "$id")
   rc=$?
   [[ $rc -eq 2 && $out == *'only the CTO session merges'* ]] || {
-    echo "FAIL: a $agent session must not merge: rc=$rc $out"
+    echo "FAIL: agent \"$agent\" must not merge: rc=$rc $out"
     fail=$((fail + 1))
   }
 done

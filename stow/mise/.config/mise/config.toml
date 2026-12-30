@@ -9,7 +9,7 @@ node = "26.12.0"
 ruby = "4.0.7"
 bun = "1.4.3"
 
-# conclave's QA role: the browser, page load at three speeds, HTML conformance
+# conclave's qa plugin: the browser, page load at three speeds, HTML conformance
 # and Chrome's Modern Web Guidance, installed through bun (see [settings]),
 # never npm.
 "npm:agent-browser" = "0.43.0"

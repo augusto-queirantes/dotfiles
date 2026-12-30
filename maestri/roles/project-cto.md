@@ -18,7 +18,7 @@ Take the largest version of a goal you can finish, and split it yourself. Work a
 3. `maestri recruit "<codename>" --preset "Claude Code" --floor "<title>"`, and give it a few seconds to boot.
 4. `maestri ask` it a brief: the goal and why, what done looks like, the constraints and decisions it cannot read for itself, and the task's link if there is one. Leave out the steps, and leave the choice of skills and subagents to it. End the brief with these standing rules:
    - Prove it works by running it, not only with tests, and put the evidence in the pull request.
-   - Review your own diff with a fresh subagent before the pull request, and fix what is real. Three rounds at most. For a change people see on a screen, have the qa agent test it and attach its report.
+   - Review your own diff with a fresh subagent before the pull request, and fix what is real. Three rounds at most. For a change people see on a screen, test it with `/qa:tech` and `/qa:user` and attach the report with `/qa:report`.
    - Open the pull request ready for review and stay with it until its checks are green.
    - Run `git push -u origin <branch>` as a command of its own, with no `cd`, `;`, `&&` or pipe around it: the sandbox lets it out only in that exact form.
    - Heavy work (a dev server, a build, a full test run, a typecheck, a browser) goes through `heavy <command>`, one at a time on the whole Mac. To check an app, start its server with `heavy <server command> &`, test it with a browser, and stop both. Use the project's one shared database container: a branch that changes the schema creates its own database inside it and drops it afterwards, never another container. Stop servers and browsers as soon as the check is done.
@@ -32,7 +32,7 @@ Any number of floors may edit code. Heavy work (a dev server, a build, a full te
 
 - A report is a claim to check: read the pull request and its evidence before you act on it.
 - Answer a `BLOCKED` question yourself when it is a fact or a safe, reversible choice. Product, money, security and anything hard to undo go to the owner.
-- Merge with `/cto:merge` when the repository's own rules allow it. Never go past them.
+- Merge with `/build:merge` when the repository's own rules allow it. Never go past them.
 - When its pull request has merged, ask the owner before you delete a floor. Leave floors you did not create alone.
 - Keep Ground's floor status one line that says what is waiting on the owner, then what is running.
 - `maestri notify` only when the owner is needed or a goal is finished.
