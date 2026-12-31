@@ -10,17 +10,18 @@
 # - anything that adds load (a heavy job, docker run/up/start, maestri recruit,
 #   maestri floor create|load, agent-browser open and the like) while memory-guard says Maestri and what it runs
 #   are near the memory limit (`heavy --check` reads its state file).
-# The session's agent comes from Claude Code's hook input, not from the
-# command, so a session cannot claim to be the CTO. Any session can start a
-# subagent of type cto, which only its agent_id tells apart, so no subagent
-# merges. A project's own agent named cto replaces the user-level one, so no
-# session merges in a project that has one. Exit 2 refuses the call.
+# The CTO session is the one whose own environment has CLAUDE_GUARD_ALLOW_MERGE=1,
+# which its preset sets (bin/maestri-presets). Its subagents share that
+# environment, so a call that names an agent never merges. Setting it in front of
+# a gh command changes nothing, but a claude started with it, or a project's
+# settings `env`, does get it: this stops accidents, not a determined session.
+# Exit 2 refuses the call.
 # Commands that mention no heavy tool skip the analysis, so most calls cost
 # two jq runs and no memory measurement.
 set -euo pipefail
 
 input=$(cat)
-agent=$(jq -r 'if .agent_id then "subagent" else .agent_type // "" end' <<<"$input")
+agent=$(jq -r '"\(.agent_type // "")\(.agent_id // "")"' <<<"$input")
 cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
 heavy_bin=${CLAUDE_GUARD_HEAVY:-${BASH_SOURCE[0]%/*}/heavy}
 
@@ -29,36 +30,16 @@ refuse() {
   exit 2
 }
 
-# project_cto: does the project, or a folder above it, define an agent named cto?
-project_cto() {
-  local start dir
-  for start in "$(jq -r '.cwd // ""' <<<"$input")" "${CLAUDE_PROJECT_DIR:-}"; do
-    dir=$start
-    while [[ $dir == /* ]]; do
-      if [[ -d $dir/.claude/agents && ! $dir/.claude/agents -ef ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents ]] &&
-        grep -rEqs "^name:[[:space:]]*[\"']?cto[\"']?[[:space:]]*(#.*)?\$" "$dir/.claude/agents/"; then
-        return 0
-      fi
-      [[ $dir == / ]] && break
-      dir=$(dirname "$dir")
-    done
-  done
-  return 1
-}
-
 git_push='(^|[^[:alnum:]_-])git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+push([[:space:]]|$)'
 force='[[:space:]](--force|--force-with-lease|--force-if-includes|-f)([=[:space:]]|$)|[[:space:]]\+[^[:space:]]'
-merge='(^|[^[:alnum:]_-])gh[[:space:]].*pr[[:space:]]+merge([[:space:]]|$)|(^|[^[:alnum:]_-])gh[[:space:]]+api[[:space:]].*pulls/[^[:space:]]+/merge'
+merge='(^|[^[:alnum:]_-])gh[[:space:]].*pr[[:space:]]+merge([^[:alnum:]_-]|$)|(^|[^[:alnum:]_-])gh[[:space:]]+api[[:space:]].*pulls/[^[:space:]]+/merge'
 
 if grep -Eq "$git_push" <<<"$cmd" && grep -Eq -- "$force" <<<"$cmd"; then
   refuse "force pushes are refused in every session. Hand it to Augusto."
 fi
 
 if grep -Eq "$merge" <<<"$cmd"; then
-  [[ "$agent" == "cto" ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
-  if project_cto; then
-    refuse "this project defines its own cto agent, so this may not be the CTO session. Hand it to Augusto."
-  fi
+  [[ ${CLAUDE_GUARD_ALLOW_MERGE:-} == 1 && -z $agent ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
   if grep -Eq -- '(^|[^[:alnum:]_-])--admin([^[:alnum:]_-]|$)' <<<"$cmd"; then
     refuse "--admin merges past the repository's rules; refused."
   fi

@@ -78,7 +78,7 @@ dotfiles/
 │   ├── nvim/.config/nvim/...
 │   ├── git/.gitconfig + .gitignore_global
 │   ├── mise/.config/mise/config.toml
-│   └── claude/.claude/    # Claude Code: settings, CLAUDE.md, the cto agent, output style
+│   └── claude/.claude/    # Claude Code: settings, CLAUDE.md, output style
 ├── maestri/roles/        # Maestri role prompts: project-cto, tech-support, cmo
 └── bin/                  # personal scripts → ~/.local/bin
     ├── claude-guard      # Claude Code PreToolUse hook: no force pushes; only the CTO merges; heavy work through `heavy`
@@ -99,9 +99,7 @@ loses their chat). It also removes the earlier CTO, Engineer and QA roles and
 the Developer and QA presets once nothing uses them.
 
 A workspace is a Project CTO on Ground plus any other role it needs (Tech
-Support, CMO). The CTO runs as the agent in
-`stow/claude/.claude/agents/cto.md` (`make stow` links it), and only its session
-may merge a pull request. It picks the agents and skills itself: code changes get a
+Support, CMO). The CTO picks the agents and skills itself: code changes get a
 floor with a plain Claude, other work gets subagents or a Claude beside it on
 Ground, and chores that come back become Maestri routines.
 

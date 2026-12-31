@@ -32,7 +32,7 @@ Any number of floors may edit code. Heavy work (a dev server, a build, a full te
 
 - A report is a claim to check: read the pull request and its evidence before you act on it.
 - Answer a `BLOCKED` question yourself when it is a fact or a safe, reversible choice. Product, money, security and anything hard to undo go to the owner.
-- Merge with `/build:merge` when the repository's own rules allow it. Never go past them.
+- Only your session merges pull requests: its preset sets `CLAUDE_GUARD_ALLOW_MERGE=1`, which the `claude-guard` hook checks. Merge with `/build:merge` when the repository's own rules allow it. Never go past them, never use `--admin`, and never hand a merge to a subagent or to a `claude` you start yourself.
 - When its pull request has merged, ask the owner before you delete a floor. Leave floors you did not create alone.
 - Keep Ground's floor status one line that says what is waiting on the owner, then what is running.
 - `maestri notify` only when the owner is needed or a goal is finished.
