@@ -3,21 +3,25 @@
 # refuses what a deny rule cannot tell apart, in any form (git -C <dir> push,
 # gh -R <repo> pr merge, gh api .../merge):
 # - a force push, in every session;
-# - merging a pull request, except in the CTO session, whose /cto:merge checks
+# - merging a pull request, except in the CTO session, whose /build:merge checks
 #   the repository's own rules first, and never with --admin;
 # - heavy work (dev servers, builds, test runs, headless browsers) that is not
 #   run through `heavy`, the one machine-wide slot (bin/heavy);
 # - anything that adds load (a heavy job, docker run/up/start, maestri recruit,
 #   maestri floor create|load, agent-browser open and the like) while memory-guard says Maestri and what it runs
 #   are near the memory limit (`heavy --check` reads its state file).
-# The session's agent comes from Claude Code's hook input, not from the
-# command, so a session cannot claim to be the CTO. Exit 2 refuses the call.
+# The CTO session is the one whose own environment has CLAUDE_GUARD_ALLOW_MERGE=1,
+# which its preset sets (bin/maestri-presets). Its subagents share that
+# environment, so a call that names an agent never merges. Setting it in front of
+# a gh command changes nothing, but a claude started with it, or a project's
+# settings `env`, does get it: this stops accidents, not a determined session.
+# Exit 2 refuses the call.
 # Commands that mention no heavy tool skip the analysis, so most calls cost
 # two jq runs and no memory measurement.
 set -euo pipefail
 
 input=$(cat)
-agent=$(jq -r '.agent_type // ""' <<<"$input")
+agent=$(jq -r '"\(.agent_type // "")\(.agent_id // "")"' <<<"$input")
 cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
 heavy_bin=${CLAUDE_GUARD_HEAVY:-${BASH_SOURCE[0]%/*}/heavy}
 
@@ -28,15 +32,15 @@ refuse() {
 
 git_push='(^|[^[:alnum:]_-])git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+push([[:space:]]|$)'
 force='[[:space:]](--force|--force-with-lease|--force-if-includes|-f)([=[:space:]]|$)|[[:space:]]\+[^[:space:]]'
-merge='(^|[^[:alnum:]_-])gh[[:space:]].*pr[[:space:]]+merge([[:space:]]|$)|(^|[^[:alnum:]_-])gh[[:space:]]+api[[:space:]].*pulls/[^[:space:]]+/merge'
+merge='(^|[^[:alnum:]_-])gh[[:space:]].*pr[[:space:]]+merge([^[:alnum:]_-]|$)|(^|[^[:alnum:]_-])gh[[:space:]]+api[[:space:]].*pulls/[^[:space:]]+/merge'
 
 if grep -Eq "$git_push" <<<"$cmd" && grep -Eq -- "$force" <<<"$cmd"; then
   refuse "force pushes are refused in every session. Hand it to Augusto."
 fi
 
 if grep -Eq "$merge" <<<"$cmd"; then
-  [[ "$agent" == "cto:cto" ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
-  if grep -Eq -- '[[:space:]]--admin([[:space:]]|$)' <<<"$cmd"; then
+  [[ ${CLAUDE_GUARD_ALLOW_MERGE:-} == 1 && -z $agent ]] || refuse "only the CTO session merges pull requests. Hand it to Augusto."
+  if grep -Eq -- '(^|[^[:alnum:]_-])--admin([^[:alnum:]_-]|$)' <<<"$cmd"; then
     refuse "--admin merges past the repository's rules; refused."
   fi
 fi

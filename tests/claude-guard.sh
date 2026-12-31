@@ -10,14 +10,14 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/guard-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fail=0 total=0
 
-hook() { # hook <command> [agent]: prints stderr, returns the hook's exit code
-  jq -n --arg c "$1" --arg a "${2:-}" '{tool_input: {command: $c}, agent_type: $a}' | { "$guard" >/dev/null; } 2>&1
+hook() { # hook <command> [agent] [agent id, for a subagent]: prints stderr, returns the hook's exit code
+  jq -n --arg c "$1" --arg a "${2:-}" --arg id "${3:-}" '{tool_input: {command: $c}, agent_type: $a} + if $id == "" then {} else {agent_id: $id} end' | { "$guard" >/dev/null; } 2>&1
 }
 
-expect() { # expect <refuse|pass> <command> [expected stderr fragment]
+expect() { # expect <refuse|pass> <command> [expected stderr fragment] [agent] [agent id]
   local want=$1 cmd=$2 frag=${3:-} out rc
   total=$((total + 1))
-  out=$(hook "$cmd")
+  out=$(hook "$cmd" "${4:-}" "${5:-}")
   rc=$?
   if { [ "$want" = refuse ] && [ "$rc" -ne 2 ]; } || { [ "$want" = pass ] && [ "$rc" -ne 0 ]; }; then
     echo "FAIL: expected $want (got exit $rc): $cmd"
@@ -31,6 +31,8 @@ expect() { # expect <refuse|pass> <command> [expected stderr fragment]
 
 # No state file: the gate is open, so only the matching is under test here.
 export MEMORY_GUARD_STATE=$tmp/none
+# The CTO session has the marker, and may run this test.
+unset CLAUDE_GUARD_ALLOW_MERGE
 
 # --- heavy work that must go through heavy ------------------------------------
 # shellcheck disable=SC2016
@@ -98,21 +100,20 @@ expect refuse 'git -C /tmp/x push -f origin x' 'force pushes'
 expect refuse 'git push origin +main' 'force pushes'
 expect refuse 'gh pr merge 5' 'only the CTO session merges'
 expect refuse 'gh api repos/o/r/pulls/5/merge -X PUT' 'only the CTO session merges'
+for c in 'gh pr merge; ls' '(gh pr merge)' 'bash -c "gh pr merge"'; do expect refuse "$c" 'only the CTO session merges'; done
 expect pass 'git push -u origin feat/x'
-total=$((total + 1))
-out=$(hook 'gh pr merge 5' cto:cto)
-rc=$?
-[ "$rc" -eq 0 ] || {
-  echo "FAIL: the CTO session must merge: $out"
-  fail=$((fail + 1))
-}
-total=$((total + 1))
-out=$(hook 'gh pr merge 5 --admin' cto:cto)
-rc=$?
-[ "$rc" -eq 2 ] || {
-  echo "FAIL: --admin must be refused for the CTO: $out"
-  fail=$((fail + 1))
-}
+# Only the session whose own environment has the marker merges, and never its subagents.
+CLAUDE_GUARD_ALLOW_MERGE=1 expect pass 'gh pr merge 5'
+CLAUDE_GUARD_ALLOW_MERGE=1 expect pass 'gh api repos/o/r/pulls/5/merge -X PUT'
+CLAUDE_GUARD_ALLOW_MERGE=0 expect refuse 'gh pr merge 5' 'only the CTO session merges'
+expect refuse 'CLAUDE_GUARD_ALLOW_MERGE=1 gh pr merge 5' 'only the CTO session merges'
+CLAUDE_GUARD_ALLOW_MERGE=1 expect refuse 'gh pr merge 5' 'only the CTO session merges' general-purpose a1
+CLAUDE_GUARD_ALLOW_MERGE=1 expect refuse 'gh pr merge 5' 'only the CTO session merges' general-purpose
+CLAUDE_GUARD_ALLOW_MERGE=1 expect refuse 'gh pr merge 5' 'only the CTO session merges' '' a1
+for c in 'gh pr merge 5 --admin' 'gh pr merge 5 --admin=true' 'gh pr merge 5 "--admin"' 'gh pr merge --admin; ls'; do
+  CLAUDE_GUARD_ALLOW_MERGE=1 expect refuse "$c" '--admin merges past'
+done
+CLAUDE_GUARD_ALLOW_MERGE=1 expect refuse 'git push --force origin x' 'force pushes'
 
 # --- the memory gate on commands that add load --------------------------------------
 now=$(date +%s)

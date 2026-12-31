@@ -55,15 +55,15 @@ if command -v claude >/dev/null 2>&1; then
   fi
 fi
 
-# conclave: the roles (each brings the actions it uses) and the Datadog plugin
-# the project manager reads metrics from. Installed plugins are left alone.
+# conclave: its plugins, and the Datadog plugin the tasks plugin reads metrics
+# from. Installed plugins are left alone.
 if command -v claude >/dev/null 2>&1; then
   if ! claude plugin marketplace list 2>/dev/null | grep -q '❯ conclave$'; then
     echo "Adding the conclave marketplace..."
     claude plugin marketplace add augusto-queirantes/conclave ||
       echo "claude plugin marketplace add conclave failed — add it manually."
   fi
-  for plugin in developer@conclave qa@conclave project-manager@conclave datadog@claude-plugins-official; do
+  for plugin in tasks@conclave build@conclave qa@conclave datadog@claude-plugins-official; do
     if ! claude plugin list 2>/dev/null | grep -q "❯ $plugin$"; then
       echo "Installing $plugin..."
       claude plugin install "$plugin" --scope user || echo "claude plugin install $plugin failed — install it manually."
@@ -99,7 +99,7 @@ if command -v atuin >/dev/null 2>&1; then
   fi
 fi
 
-# gh: conclave's project manager moves tasks on GitHub Projects, which needs
+# gh: conclave's tasks plugin moves tasks on GitHub Projects, which needs
 # the token's `project` scope, and `gh auth login` does not grant it unasked.
 # Signing in or refreshing opens the browser once; a token with it is left alone.
 if command -v gh >/dev/null 2>&1; then
